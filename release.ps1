@@ -78,9 +78,9 @@ try {
 }
 if ($remoteTags -contains $tag) { throw "Release $tag ja existe em $slug." }
 
-$initPath = Join-Path $here "lumen\__init__.py"
+$initPath = Join-Path $here "fedra\__init__.py"
 $init = [IO.File]::ReadAllText($initPath)
-if ($init -notmatch '__version__\s*=\s*"([^"]+)"') { throw "Nao achei __version__ em lumen\__init__.py" }
+if ($init -notmatch '__version__\s*=\s*"([^"]+)"') { throw "Nao achei __version__ em fedra\__init__.py" }
 $oldVersion = $Matches[1]
 $init = [regex]::Replace($init, '(__version__\s*=\s*")[^"]+(")', ('${1}' + $Version + '${2}'))
 [IO.File]::WriteAllText($initPath, $init, (New-Object System.Text.UTF8Encoding($false)))
@@ -99,7 +99,7 @@ New-Item -ItemType Directory -Force $buildRoot | Out-Null
     -Python $Python -DistPath $distPath -WorkPath $workPath -SpecPath $specPath
 if ($LASTEXITCODE -ne 0) { throw "Build falhou." }
 
-$exe = Join-Path $distPath "Lumen.exe"
+$exe = Join-Path $distPath "FedraMusic.exe"
 if (-not (Test-Path $exe)) { throw "Executavel nao gerado: $exe" }
 
 Write-Host "==> selftest"
@@ -122,14 +122,14 @@ $sizeMb = [math]::Round((Get-Item $exe).Length / 1MB, 1)
 Write-Host "==> copia local"
 $localDist = Join-Path $here "dist"
 New-Item -ItemType Directory -Force $localDist | Out-Null
-$localExe = Join-Path $localDist "Lumen.exe"
+$localExe = Join-Path $localDist "FedraMusic.exe"
 try {
     Copy-Item -Force $exe $localExe -ErrorAction Stop
-    Write-Host "dist\Lumen.exe atualizado"
+    Write-Host "dist\FedraMusic.exe atualizado"
 } catch {
-    $alt = Join-Path $localDist "Lumen-$Version.exe"
+    $alt = Join-Path $localDist "FedraMusic-$Version.exe"
     Copy-Item -Force $exe $alt
-    Write-Host "dist\Lumen.exe em uso; novo exe salvo em $alt"
+    Write-Host "dist\FedraMusic.exe em uso; novo exe salvo em $alt"
 }
 
 Write-Host "==> commit e push"
@@ -139,7 +139,7 @@ if ($LASTEXITCODE -ne 0) { throw "git add falhou." }
 if ($LASTEXITCODE -ne 0) { throw "git commit falhou (sem mudancas?)." }
 & $git push origin $branch
 if ($LASTEXITCODE -ne 0) { throw "git push falhou." }
-& $git tag -a $tag -m "Lumen $tag"
+& $git tag -a $tag -m "Fedra Music $tag"
 if ($LASTEXITCODE -ne 0) { throw "git tag falhou." }
 & $git push origin "refs/tags/$tag"
 if ($LASTEXITCODE -ne 0) { throw "git push da tag falhou." }
@@ -152,19 +152,19 @@ if ($NotesFile) {
     $notesText = $Notes
 } else {
     $notesText = @"
-Player de musica offline para Windows com interface translucida e desfoque de fundo.
+Fedra Music - Player de musica offline para Windows.
 
 ## Download
-- ``Lumen.exe`` ($sizeMb MB): arquivo unico, portatil, sem instalacao e sem internet.
+- ``FedraMusic.exe`` ($sizeMb MB): arquivo unico, portatil, sem instalacao e sem internet.
 
 ## Integridade
-SHA-256 do ``Lumen.exe``: ``$sha``
+SHA-256 do ``FedraMusic.exe``: ``$sha``
 "@
 }
 [IO.File]::WriteAllText($notesTmp, $notesText, (New-Object System.Text.UTF8Encoding($false)))
 
 try {
-    & $gh release create $tag $exe --repo $slug --title "Lumen $tag" --notes-file $notesTmp
+    & $gh release create $tag $exe --repo $slug --title "Fedra Music $tag" --notes-file $notesTmp
     if ($LASTEXITCODE -ne 0) { throw "gh release create falhou." }
     $url = (& $gh release view $tag --repo $slug --json url --jq ".url").Trim()
 } finally {

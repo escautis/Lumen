@@ -528,46 +528,48 @@ def lyrics_for(audio_path):
 class Store:
     def __init__(self):
         base = os.environ.get("APPDATA") or str(Path.home())
-        self.dir = Path(base) / "Lumen"
-        self.photos_dir = self.dir / "backgrounds"
+        self.base = Path(base)
+        self.dir = self.base / "FedraMusic"
+        self.legacy_state_path = self.base / "Lumen" / "state.json"
         self.dir.mkdir(parents=True, exist_ok=True)
-        self.photos_dir.mkdir(parents=True, exist_ok=True)
         self.state_path = self.dir / "state.json"
 
     def defaults(self):
+        from .theme import DEFAULT_ACCENT
         return {
             "tracks": [],
+            "favorites": [],
+            "playlists": [],
+            "recent": [],
             "volume": 0.8,
             "muted": False,
             "shuffle": False,
             "repeat": "off",
             "theme": "dark",
-            "photos": [],
-            "photo_index": 0,
-            "opacity": DEFAULT_OPACITY,
             "last_track": None,
-            "size": [1180, 740],
-            "fx": 3,
+            "size": [1320, 780],
             "volume_v2": True,
             "eq_preset": "flat",
             "eq_gains": [0.0, 0.0, 0.0, 0.0, 0.0],
             "close_to_tray": True,
             "tray_hint_shown": False,
-            "accent_color": "",
-            "border_tint": 0.20,
+            "accent_color": DEFAULT_ACCENT,
             "sort_mode": "added",
-            "list_scale": 1.15,
-            "sidebar_width": 390,
+            "list_scale": 1.0,
+            "sidebar_width": 410,
+            "show_lyrics": True,
         }
 
     def load(self):
         from .audio import (EQ_PRESET_GAINS, EQ_PRESET_KEYS, clamp_gains, legacy_volume_to_new)
-        from .theme import DEFAULT_TINT, MAX_TINT, normalize_accent
+        from .theme import DEFAULT_ACCENT, normalize_accent
         data = self.defaults()
         raw = {}
+        source_path = self.state_path if self.state_path.exists() else self.legacy_state_path
+        migrating = (source_path == self.legacy_state_path and source_path.exists())
         try:
-            if self.state_path.exists():
-                loaded = json.loads(self.state_path.read_text(encoding="utf-8"))
+            if source_path.exists():
+                loaded = json.loads(source_path.read_text(encoding="utf-8"))
                 if isinstance(loaded, dict):
                     raw = loaded
                     for k in data:
@@ -575,6 +577,13 @@ class Store:
                             data[k] = raw[k]
         except Exception:
             raw = {}
+        if migrating:
+            # Start Fedra Music with its signature violet accent unless user explicitly picked one later
+            data["accent_color"] = DEFAULT_ACCENT
+            data["size"] = [1320, 780]
+            data["sidebar_width"] = max(360, int(raw.get("sidebar_width", 410) or 410))
+            data["list_scale"] = 1.0
+
         tracks = []
         seen = set()
         for p in data.get("tracks") or []:
@@ -587,25 +596,52 @@ class Store:
             except Exception:
                 pass
         data["tracks"] = tracks
-        photos = []
-        for p in data.get("photos") or []:
+
+        favs = []
+        fav_seen = set()
+        for p in data.get("favorites") or []:
             try:
-                if os.path.isfile(p):
-                    photos.append(p)
+                nk = os.path.normcase(os.path.abspath(p))
+                if nk in seen and nk not in fav_seen:
+                    fav_seen.add(nk)
+                    favs.append(p)
             except Exception:
                 pass
-        data["photos"] = photos
-        if not photos:
-            data["photo_index"] = 0
-        else:
+        data["favorites"] = favs
+
+        playlists = []
+        for pl in data.get("playlists") or []:
+            if not isinstance(pl, dict):
+                continue
+            name = str(pl.get("name") or "").strip()
+            if not name:
+                continue
+            pid = str(pl.get("id") or uuid.uuid4().hex[:10])
+            pl_tracks = []
+            pl_seen = set()
+            for p in pl.get("tracks") or []:
+                try:
+                    nk = os.path.normcase(os.path.abspath(p))
+                    if nk in seen and nk not in pl_seen:
+                        pl_seen.add(nk)
+                        pl_tracks.append(p)
+                except Exception:
+                    pass
+            playlists.append({"id": pid, "name": name, "tracks": pl_tracks})
+        data["playlists"] = playlists
+
+        recent = []
+        rec_seen = set()
+        for p in data.get("recent") or []:
             try:
-                data["photo_index"] = int(data.get("photo_index", 0)) % len(photos)
+                nk = os.path.normcase(os.path.abspath(p))
+                if nk in seen and nk not in rec_seen:
+                    rec_seen.add(nk)
+                    recent.append(p)
             except Exception:
-                data["photo_index"] = 0
-        try:
-            data["opacity"] = max(0.0, min(1.0, float(data.get("opacity", DEFAULT_OPACITY))))
-        except Exception:
-            data["opacity"] = DEFAULT_OPACITY
+                pass
+        data["recent"] = recent[:100]
+
         try:
             data["volume"] = max(0.0, min(1.0, float(data.get("volume", 0.8))))
         except Exception:
@@ -618,35 +654,22 @@ class Store:
         data["muted"] = bool(data.get("muted"))
         data["close_to_tray"] = bool(data.get("close_to_tray", True))
         data["tray_hint_shown"] = bool(data.get("tray_hint_shown", False))
-        data["accent_color"] = normalize_accent(data.get("accent_color", ""))
-        try:
-            tint = float(data.get("border_tint", DEFAULT_TINT))
-        except Exception:
-            tint = DEFAULT_TINT
-        data["border_tint"] = max(0.0, min(MAX_TINT, tint))
+        data["show_lyrics"] = bool(data.get("show_lyrics", True))
+        data["accent_color"] = normalize_accent(data.get("accent_color", DEFAULT_ACCENT))
         if data.get("sort_mode") not in SORT_MODES:
             data["sort_mode"] = "added"
         try:
-            data["list_scale"] = max(0.85, min(1.60, float(data.get("list_scale", 1.15))))
+            data["list_scale"] = max(0.85, min(1.60, float(data.get("list_scale", 1.0))))
         except Exception:
-            data["list_scale"] = 1.15
+            data["list_scale"] = 1.0
         try:
-            data["sidebar_width"] = max(300, min(680, int(data.get("sidebar_width", 390))))
+            data["sidebar_width"] = max(300, min(720, int(data.get("sidebar_width", 410))))
         except Exception:
-            data["sidebar_width"] = 390
+            data["sidebar_width"] = 410
 
-        # one-time migrations from 1.0.x state files
-        if raw:
-            if not raw.get("volume_v2"):
-                data["volume"] = legacy_volume_to_new(data["volume"])
-            try:
-                fx = int(raw.get("fx", 1))
-            except Exception:
-                fx = 1
-            if fx < 2:
-                data["opacity"] = max(data["opacity"], 0.86)
+        if raw and not raw.get("volume_v2"):
+            data["volume"] = legacy_volume_to_new(data["volume"])
         data["volume_v2"] = True
-        data["fx"] = 3
 
         preset = data.get("eq_preset")
         if preset not in EQ_PRESET_KEYS:
@@ -664,25 +687,5 @@ class Store:
             tmp = self.state_path.with_suffix(".tmp")
             tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
             os.replace(tmp, self.state_path)
-        except Exception:
-            pass
-
-    def add_photo(self, src):
-        src_path = Path(src)
-        ext = src_path.suffix.lower()
-        if ext not in IMAGE_EXTS:
-            ext = ".png"
-        dest = self.photos_dir / ("bg_" + uuid.uuid4().hex[:12] + ext)
-        try:
-            shutil.copyfile(src_path, dest)
-            return str(dest)
-        except Exception:
-            return None
-
-    def remove_photo(self, stored_path):
-        try:
-            p = Path(stored_path)
-            if p.exists() and p.resolve().parent == self.photos_dir.resolve():
-                p.unlink()
         except Exception:
             pass
