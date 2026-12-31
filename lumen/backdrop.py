@@ -62,7 +62,7 @@ class Backdrop(QObject):
         super().__init__(parent)
         self.photos = []
         self.index = -1
-        self.opacity = 0.6
+        self.opacity = 0.88
         self.theme_name = "dark"
         self._cur_path = None
         self._prev_path = None
@@ -300,14 +300,14 @@ class Backdrop(QObject):
 
         # gentle vignette for depth
         vg = QRadialGradient(QPointF(w * 0.5, h * 0.45), max(w, h) * 0.75)
-        edge = QColor(0, 0, 0, 60 if self.theme_name == "dark" else 18)
-        vg.setColorAt(0.55, QColor(0, 0, 0, 0))
+        edge = QColor(0, 0, 0, 34 if self.theme_name == "dark" else 8)
+        vg.setColorAt(0.58, QColor(0, 0, 0, 0))
         vg.setColorAt(1.0, edge)
         p.fillRect(QRectF(0, 0, w, h), vg)
         p.end()
 
-        sw = max(8, int(round(w / 8)))
-        sh = max(8, int(round(h / 8)))
+        sw = max(8, int(round(w / 4.5)))
+        sh = max(8, int(round(h / 4.5)))
         small = raw.toImage().scaled(sw, sh, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
         self._raw = raw
-        self._blur = _blur_image(small, 11.0)
+        self._blur = _blur_image(small, 5.0)

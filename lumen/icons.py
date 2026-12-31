@@ -170,4 +170,10 @@ def paint_icon(p, name, rect, color, weight=1.8):
             p.setPen(pen)
             p.setBrush(Qt.NoBrush)
             p.drawEllipse(QPointF(kx, y), 2.4, 2.4)
+    elif name == "eq":
+        for x, ky in ((6.4, 15.2), (12.0, 8.4), (17.6, 12.6)):
+            lines(((x, 3.8), (x, ky - 2.6)), ((x, ky + 2.6), (x, 20.2)))
+            p.setPen(pen)
+            p.setBrush(Qt.NoBrush)
+            p.drawEllipse(QPointF(x, ky), 2.2, 2.2)
     p.restore()

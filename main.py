@@ -8,17 +8,20 @@ import time
 from PySide6.QtCore import (QEvent, QPoint, QPointF, QRectF, QSize, Qt, QThread, QTimer, QUrl, Signal)
 from PySide6.QtGui import (QColor, QCursor, QGuiApplication, QIcon, QLinearGradient, QPainter,
                            QPainterPath, QPen, QPixmap)
-from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
+from PySide6.QtMultimedia import QMediaPlayer
 from PySide6.QtWidgets import (QApplication, QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit,
-                               QSizePolicy, QScrollArea, QStackedLayout, QVBoxLayout, QWidget)
+                               QMenu, QSizePolicy, QScrollArea, QStackedLayout, QSystemTrayIcon,
+                               QVBoxLayout, QWidget)
 
 from lumen import APP_NAME, theme
+from lumen.audio import (AudioEngine, EQ_PRESET_GAINS, EQ_PRESET_KEYS, EQ_PRESET_LABELS,
+                         FILTER_DELAY_MS, clamp_gains)
 from lumen.backdrop import Backdrop
 from lumen.icons import paint_icon
-from lumen.library import AUDIO_EXTS, IMAGE_EXTS, Store, cover_for, read_track
-from lumen.widgets import (AppearancePanel, CoverArt, ElidedLabel, GlassPanel, GlassSlider, IconButton,
-                           MiniCover, PillButton, PlayButton, PlaylistView, SearchBox, apply_theme,
-                           draw_soft_shadow, make_label)
+from lumen.library import AUDIO_EXTS, IMAGE_EXTS, Store, cover_for, lyrics_for, read_track
+from lumen.widgets import (AppearancePanel, ElidedLabel, EQPanel, GlassPanel, GlassSlider, IconButton,
+                           LyricsStage, MiniCover, PillButton, PlayButton, PlaylistView, SearchBox,
+                           apply_theme, draw_soft_shadow, make_label, rgba)
 
 
 def resource_path(rel):
@@ -184,6 +187,16 @@ class MainWindow(QWidget):
         self.opacity = float(state["opacity"])
         self.photos = list(state["photos"])
         self.photo_index = int(state["photo_index"]) if self.photos else 0
+        self.eq_preset = state.get("eq_preset", "flat")
+        self.eq_gains = clamp_gains(state.get("eq_gains"))
+        self.close_to_tray = bool(state.get("close_to_tray", True))
+        self._quitting = False
+        self._shutdown_done = False
+        self._tray = None
+        self._tray_menu = None
+        self._tray_toggle_act = None
+        self._tray_track_acts = []
+        self.tray_hint_shown = bool(state.get("tray_hint_shown", False))
 
         self.shuffle_queue = []
         self.history = []
@@ -228,6 +241,7 @@ class MainWindow(QWidget):
         self._init_player()
         self._init_backdrop()
         self._apply_theme(save=False)
+        self._init_tray()
         self._sync_window_chrome()
         self._refresh_library_ui()
         self._apply_state_to_controls()
@@ -269,7 +283,13 @@ class MainWindow(QWidget):
         self.panel.pickRequested.connect(self.pick_photo)
         self.panel.opacityChanged.connect(self._on_opacity_changed)
         self.panel.themePicked.connect(self.set_theme_name)
+        self.panel.closeBehaviorPicked.connect(self.set_close_to_tray)
         self.panel.closeRequested.connect(self.hide_panel)
+
+        self.eq_panel = EQPanel(self.backdrop, self)
+        self.eq_panel.hide()
+        self.eq_panel.changed.connect(self._on_eq_changed)
+        self.eq_panel.closeRequested.connect(self.hide_eq_panel)
 
     def _build_sidebar(self):
         self.sidebar = GlassPanel(self.backdrop, radius=28)
@@ -356,8 +376,10 @@ class MainWindow(QWidget):
         nl.addLayout(top)
 
         nl.addStretch(1)
-        self.cover = CoverArt(272, 14)
-        nl.addWidget(self.cover, 0, Qt.AlignHCenter)
+        self.stage = LyricsStage()
+        self.stage.lineActivated.connect(self._seek_to_seconds)
+        self.cover = self.stage.cover
+        nl.addWidget(self.stage, 0)
         nl.addSpacing(8)
         self.title_lbl = ElidedLabel("Nada tocando", 26, theme.DEMI, "text", Qt.AlignHCenter)
         self.title_lbl.setFixedHeight(36)
@@ -436,13 +458,19 @@ class MainWindow(QWidget):
         right_box = QWidget()
         rh = QHBoxLayout(right_box)
         rh.setContentsMargins(0, 0, 0, 0)
-        rh.setSpacing(4)
+        rh.setSpacing(2)
         rh.addStretch(1)
+        self.btn_eq = IconButton("eq", 34, 18, "Equalizador (E)", soft=True)
         self.btn_vol = IconButton("vol", 34, 18, "Silenciar (M)", soft=True)
         self.vol_slider = GlassSlider(use_accent=True, height=22, track_h=4.5, knob_r=6.0)
-        self.vol_slider.setFixedWidth(104)
+        self.vol_slider.setFixedWidth(82)
+        self.vol_pct = make_label("80%", 11.5, theme.MEDIUM, "text3")
+        self.vol_pct.setFixedWidth(38)
+        self.vol_pct.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        rh.addWidget(self.btn_eq)
         rh.addWidget(self.btn_vol)
         rh.addWidget(self.vol_slider)
+        rh.addWidget(self.vol_pct)
         row.addWidget(right_box, 1)
         dl.addLayout(row)
         right.addWidget(self.dock, 0)
@@ -452,6 +480,7 @@ class MainWindow(QWidget):
         self.btn_play.clicked.connect(self.toggle_play)
         self.btn_next.clicked.connect(lambda: self.next_track(auto=False))
         self.btn_repeat.clicked.connect(self.cycle_repeat)
+        self.btn_eq.clicked.connect(self.toggle_eq_panel)
         self.btn_vol.clicked.connect(self.toggle_mute)
         self.seek.pressed.connect(self._seek_pressed)
         self.seek.valueChanged.connect(self._seek_moved)
@@ -461,11 +490,11 @@ class MainWindow(QWidget):
 
     # ------------------------------------------------------------- player
     def _init_player(self):
-        self.player = QMediaPlayer(self)
-        self.audio = QAudioOutput(self)
-        self.player.setAudioOutput(self.audio)
-        self.audio.setVolume(self.volume)
-        self.audio.setMuted(self.muted)
+        self.engine = AudioEngine(self)
+        self.player = self.engine.player
+        self.engine.set_volume(self.volume)
+        self.engine.set_muted(self.muted)
+        self.engine.set_eq(self.eq_gains)
         self.player.positionChanged.connect(self._on_position)
         self.player.durationChanged.connect(self._on_duration)
         self.player.playbackStateChanged.connect(self._on_playback_state)
@@ -478,6 +507,7 @@ class MainWindow(QWidget):
         self.panel.set_photos(self.photos, self.photo_index)
         self.panel.set_opacity(self.opacity)
         self.panel.set_theme_name(self.theme_name)
+        self.panel.set_close_to_tray(self.close_to_tray)
 
     def _apply_state_to_controls(self):
         self.vol_slider.set_value(self.volume)
@@ -488,6 +518,11 @@ class MainWindow(QWidget):
                                     "all": "Repetir: todas",
                                     "one": "Repetir: uma faixa"}[self.repeat])
         self._update_vol_icon()
+        self._update_volume_label()
+        self._update_eq_button()
+        self.panel.set_close_to_tray(self.close_to_tray)
+        self.titlebar.btn_close.setToolTip("Fechar para bandeja" if self.close_to_tray
+                                           else "Fechar")
         self.btn_shuffle.setToolTip("Modo aleatório (S) · ligado" if self.shuffle
                                     else "Modo aleatório (S) · desligado")
         self.seek.set_enabled(False)
@@ -537,7 +572,7 @@ class MainWindow(QWidget):
         self.mini_title.setText("Nada tocando")
         self.mini_artist.setText("Sua biblioteca offline")
         self.fmt_badge.hide()
-        self.cover.set_cover(None)
+        self.stage.set_track(None, None)
         self.mini_cover.set_cover(None)
         self.pos_lbl.setText("0:00")
         self.dur_lbl.setText("0:00")
@@ -545,6 +580,7 @@ class MainWindow(QWidget):
         self.seek.set_enabled(False)
         self.playlist.set_active(-1, True)
         self.setWindowTitle(APP_NAME)
+        self._update_tray_tooltip()
         self._update_controls_enabled()
 
     def _update_controls_enabled(self):
@@ -555,6 +591,8 @@ class MainWindow(QWidget):
         self.btn_shuffle.set_enabled(has)
         self.btn_repeat.set_enabled(has)
         self.seek.set_enabled(has and self.current >= 0)
+        for act in getattr(self, "_tray_track_acts", []):
+            act.setEnabled(has)
 
     def _play_index(self, idx, record=True, autoplay=True):
         if idx < 0 or idx >= len(self.tracks):
@@ -569,7 +607,8 @@ class MainWindow(QWidget):
         if self.shuffle and idx in self.shuffle_queue:
             self.shuffle_queue.remove(idx)
         pm = cover_for(tr.path)
-        self.cover.set_cover(pm)
+        self.stage.set_track(pm, lyrics_for(tr.path))
+        self.stage.set_position(0.0)
         self.mini_cover.set_cover(pm)
         self.title_lbl.setText(tr.title)
         self.artist_lbl.setText(tr.display_artist)
@@ -582,13 +621,16 @@ class MainWindow(QWidget):
         self.pos_lbl.setText("0:00")
         self.seek.set_value(0)
         self.dur_lbl.setText(fmt_time(tr.duration) if tr.duration > 0 else "0:00")
+        self.engine.flush()
         self.player.setSource(QUrl.fromLocalFile(tr.path))
-        self.audio.setMuted(self.muted)
-        self.audio.setVolume(self.volume)
+        self.engine.set_muted(self.muted)
+        self.engine.set_volume(self.volume)
+        self.engine.set_eq(self.eq_gains)
         self.playlist.set_active(idx, True)
         self.seek.set_enabled(True)
         self._ensure_visible(idx)
         self.state["last_track"] = tr.path
+        self._update_tray_tooltip()
         if autoplay:
             self.player.play()
         self._save()
@@ -612,6 +654,7 @@ class MainWindow(QWidget):
             self._play_index(0, record=False, autoplay=True)
             return
         if self.player.mediaStatus() == QMediaPlayer.MediaStatus.EndOfMedia:
+            self.engine.flush()
             self.player.setPosition(0)
         self.player.play()
 
@@ -633,7 +676,9 @@ class MainWindow(QWidget):
                 self._refill_shuffle()
             if not self.shuffle_queue:
                 if self.repeat == "all":
+                    self.engine.flush()
                     self.player.setPosition(0)
+                    self._update_lyrics(0)
                     self.player.play()
                 return
             nxt = self.shuffle_queue.pop(0)
@@ -647,6 +692,11 @@ class MainWindow(QWidget):
         elif self.repeat == "all":
             self._play_index(0, record=True)
 
+    def _restart_current(self):
+        self.engine.flush()
+        self.player.setPosition(0)
+        self._update_lyrics(0)
+
     def prev_track(self):
         n = len(self.tracks)
         if n == 0:
@@ -655,7 +705,7 @@ class MainWindow(QWidget):
             self._play_index(0, record=False)
             return
         if self.player.position() > 3500:
-            self.player.setPosition(0)
+            self._restart_current()
             return
         if self.shuffle:
             while self.history:
@@ -663,14 +713,14 @@ class MainWindow(QWidget):
                 if 0 <= prev < n and prev != self.current:
                     self._play_index(prev, record=False)
                     return
-            self.player.setPosition(0)
+            self._restart_current()
             return
         if self.current - 1 >= 0:
             self._play_index(self.current - 1, record=False)
         elif self.repeat == "all":
             self._play_index(n - 1, record=False)
         else:
-            self.player.setPosition(0)
+            self._restart_current()
 
     def toggle_shuffle(self):
         if not self.tracks:
@@ -706,6 +756,7 @@ class MainWindow(QWidget):
         dur = self.player.duration()
         if dur > 0:
             self.seek.set_value(ms / float(dur))
+        self._update_lyrics(ms)
 
     def _on_duration(self, ms):
         if ms <= 0:
@@ -722,6 +773,8 @@ class MainWindow(QWidget):
     def _on_playback_state(self, state):
         playing = state == QMediaPlayer.PlaybackState.PlayingState
         self.btn_play.set_playing(playing)
+        if self._tray_toggle_act is not None:
+            self._tray_toggle_act.setText("Pausar" if playing else "Tocar")
         if playing:
             if not self._eq_timer.isActive():
                 self._eq_timer.start()
@@ -737,7 +790,9 @@ class MainWindow(QWidget):
         if self.current < 0:
             return
         if self.repeat == "one":
+            self.engine.flush()
             self.player.setPosition(0)
+            self._update_lyrics(0)
             self.player.play()
             return
         self.next_track(auto=True)
@@ -753,6 +808,24 @@ class MainWindow(QWidget):
     def _eq_tick(self):
         self._phase += 0.55
         self.playlist.set_phase(self._phase)
+        self._update_lyrics()
+
+    def _update_lyrics(self, ms=None):
+        if not hasattr(self, "stage") or self.current < 0:
+            return
+        if ms is None:
+            ms = self.player.position()
+        heard = max(0.0, float(ms) - self.engine.buffered_ms() - FILTER_DELAY_MS)
+        self.stage.set_position(heard / 1000.0)
+
+    def _seek_to_seconds(self, seconds):
+        dur = self.player.duration()
+        if self.current < 0 or dur <= 0:
+            return
+        target = int(max(0.0, min(dur / 1000.0, float(seconds))) * 1000.0)
+        self.player.setPosition(target)
+        self.engine.flush()
+        self._update_lyrics(target)
 
     def _seek_pressed(self):
         self._seeking = True
@@ -762,12 +835,16 @@ class MainWindow(QWidget):
             dur = self.player.duration()
             if dur > 0:
                 self.pos_lbl.setText(fmt_time(dur * value / 1000.0))
+                self._update_lyrics(int(dur * value))
 
     def _seek_released(self):
         self._seeking = False
         dur = self.player.duration()
         if dur > 0:
-            self.player.setPosition(int(dur * self.seek.value()))
+            target = int(dur * self.seek.value())
+            self.player.setPosition(target)
+            self.engine.flush()
+            self._update_lyrics(target)
 
     def _nudge(self, delta_ms):
         dur = self.player.duration()
@@ -775,15 +852,32 @@ class MainWindow(QWidget):
             return
         pos = max(0, min(dur, self.player.position() + delta_ms))
         self.player.setPosition(pos)
+        self.engine.flush()
+        self._update_lyrics(pos)
 
     def _on_volume(self, value):
         self.volume = float(value)
         if self.muted and value > 0.001:
             self.muted = False
-            self.audio.setMuted(False)
-        self.audio.setVolume(self.volume)
+            self.engine.set_muted(False)
+        self.engine.set_volume(self.volume)
         self._update_vol_icon()
+        self._update_volume_label()
         self._schedule_save()
+
+    def _change_volume(self, delta):
+        nv = max(0.0, min(1.0, self.volume + delta))
+        if self.muted and nv > 0.001:
+            self.muted = False
+            self.engine.set_muted(False)
+        self.vol_slider.set_value(nv)
+        self._on_volume(nv)
+        self._save()
+
+    def _update_volume_label(self):
+        pct = int(round(self.volume * 100))
+        self.vol_pct.setText("mudo" if self.muted else f"{pct}%")
+        self.vol_slider.setToolTip(f"Volume: {pct}% (M para silenciar)")
 
     def _update_vol_icon(self):
         if self.muted or self.volume <= 0.001:
@@ -798,8 +892,9 @@ class MainWindow(QWidget):
 
     def toggle_mute(self):
         self.muted = not self.muted
-        self.audio.setMuted(self.muted)
+        self.engine.set_muted(self.muted)
         self._update_vol_icon()
+        self._update_volume_label()
         self._save()
 
     # ------------------------------------------------------ library actions
@@ -884,6 +979,7 @@ class MainWindow(QWidget):
         tr = self.tracks[index]
         was_current = index == self.current
         if was_current:
+            self.engine.flush()
             self.player.stop()
             self.player.setSource(QUrl())
         self.tracks.pop(index)
@@ -997,9 +1093,12 @@ class MainWindow(QWidget):
             self.show_panel()
 
     def show_panel(self):
+        if self.eq_panel.isVisible():
+            self.hide_eq_panel()
         self.panel.set_photos(self.photos, self.photo_index)
         self.panel.set_opacity(self.opacity)
         self.panel.set_theme_name(self.theme_name)
+        self.panel.set_close_to_tray(self.close_to_tray)
         self._place_panel()
         self.panel.show()
         self.panel.raise_()
@@ -1021,6 +1120,58 @@ class MainWindow(QWidget):
         y = (6 if mx else 12) + 44 + 2
         self.panel.setGeometry(x, y, w, h)
 
+    # ------------------------------------------------------------ equalizer
+    def toggle_eq_panel(self):
+        if self.eq_panel.isVisible():
+            self.hide_eq_panel()
+        else:
+            self.show_eq_panel()
+
+    def show_eq_panel(self):
+        if self.panel.isVisible():
+            self.hide_panel()
+        self.eq_panel.set_state(self.eq_preset, self.eq_gains)
+        self._place_eq_panel()
+        self.eq_panel.show()
+        self.eq_panel.raise_()
+        self.btn_eq.set_active(True)
+        self.update()
+
+    def hide_eq_panel(self):
+        if self.eq_panel.isVisible():
+            self.eq_panel.hide()
+        self.btn_eq.set_active(False)
+        self.update()
+
+    def _place_eq_panel(self):
+        if not hasattr(self, "eq_panel"):
+            return
+        self.eq_panel.adjustSize()
+        w = self.eq_panel.width()
+        h = self.eq_panel.sizeHint().height()
+        dl = self.dock.mapTo(self, QPoint(0, 0))
+        x = max(8, dl.x() + self.dock.width() - w - 18)
+        y = max(52, dl.y() - h - 10)
+        self.eq_panel.setGeometry(x, y, w, h)
+
+    def _on_eq_changed(self, preset, gains):
+        if preset not in EQ_PRESET_KEYS:
+            preset = "custom"
+        self.eq_preset = preset
+        self.eq_gains = clamp_gains(gains)
+        self.engine.set_eq(self.eq_gains)
+        self._update_eq_button()
+        self._save()
+
+    def _update_eq_button(self):
+        if not hasattr(self, "btn_eq"):
+            return
+        active = (self.eq_preset != "flat") or any(abs(g) > 0.05 for g in self.eq_gains)
+        self.btn_eq.set_active(active)
+        label = EQ_PRESET_LABELS.get(self.eq_preset, "Personalizado")
+        self.btn_eq.setToolTip(f"Equalizador (E) · {label}")
+        self.btn_eq.update()
+
     def toggle_theme(self):
         self.set_theme_name("light" if self.theme_name == "dark" else "dark")
 
@@ -1040,10 +1191,137 @@ class MainWindow(QWidget):
         apply_theme(self)
         self.panel.set_theme_name(self.theme_name)
         self.panel.update()
+        if hasattr(self, "eq_panel"):
+            self.eq_panel.update()
+        if hasattr(self, "stage"):
+            self.stage.update()
+        self._style_tray_menu()
         self.update()
         if save:
             self.state["theme"] = self.theme_name
             self._save()
+
+    # ------------------------------------------------------------------ tray
+    def _make_tray_icon(self):
+        icon_file = resource_path(os.path.join("assets", "icon.ico"))
+        icon = QIcon(icon_file) if os.path.exists(icon_file) else self.windowIcon()
+        if icon.isNull():
+            pm = QPixmap(64, 64)
+            pm.fill(Qt.transparent)
+            p = QPainter(pm)
+            p.setRenderHint(QPainter.Antialiasing, True)
+            t = theme.current()
+            g = QLinearGradient(0, 0, 64, 64)
+            g.setColorAt(0.0, QColor(t.accent_hi))
+            g.setColorAt(1.0, QColor(t.accent2))
+            p.setPen(Qt.NoPen)
+            p.setBrush(QBrush(g))
+            p.drawRoundedRect(QRectF(2, 2, 60, 60), 18, 18)
+            paint_icon(p, "note", QRectF(12, 12, 40, 40), QColor(255, 255, 255), 3.0)
+            p.end()
+            icon = QIcon(pm)
+        return icon
+
+    def _style_tray_menu(self):
+        menu = getattr(self, "_tray_menu", None)
+        if menu is None:
+            return
+        t = theme.current()
+        bg = QColor(t.menu_bg)
+        bg.setAlpha(248)
+        hover = QColor(t.accent if t.dark else t.chip_hover)
+        menu.setStyleSheet(
+            f"QMenu{{background:{rgba(bg)};color:{rgba(t.text)};border:1px solid {rgba(t.border_b)};"
+            f"border-radius:12px;padding:6px;}}"
+            f"QMenu::item{{padding:7px 24px 7px 14px;border-radius:8px;background:transparent;}}"
+            f"QMenu::item:selected{{background:{rgba(hover)};color:{'#ffffff' if t.dark else rgba(t.text)};}}"
+            f"QMenu::item:disabled{{color:{rgba(t.text3)};}}"
+            f"QMenu::separator{{height:1px;background:{rgba(t.border_b)};margin:5px 8px;}}"
+            f"QMenu::indicator{{width:10px;height:10px;border-radius:5px;}}"
+            f"QMenu::indicator:unchecked{{background:transparent;border:1px solid {rgba(t.border_b)};}}"
+            f"QMenu::indicator:checked{{background:{rgba(t.accent)};border:1px solid {rgba(t.accent_hi)};}}")
+
+    def _init_tray(self):
+        if not QSystemTrayIcon.isSystemTrayAvailable():
+            self.close_to_tray = False
+            self.panel.set_tray_available(False)
+            self.state["close_to_tray"] = False
+            return
+        tray = QSystemTrayIcon(self._make_tray_icon(), self)
+        menu = QMenu(self)
+        menu.setFont(theme.font(12.5, theme.MEDIUM))
+        self._tray_menu = menu
+        self._style_tray_menu()
+
+        act_show = menu.addAction("Mostrar Lumen")
+        act_show.triggered.connect(self._tray_restore)
+        menu.addSeparator()
+        self._tray_toggle_act = menu.addAction("Tocar")
+        self._tray_toggle_act.triggered.connect(self.toggle_play)
+        act_prev = menu.addAction("Anterior")
+        act_prev.triggered.connect(self.prev_track)
+        act_next = menu.addAction("Próxima")
+        act_next.triggered.connect(lambda: self.next_track(auto=False))
+        self._tray_track_acts = [self._tray_toggle_act, act_prev, act_next]
+        menu.addSeparator()
+        act_tray = menu.addAction("Fechar para bandeja")
+        act_tray.setCheckable(True)
+        act_tray.setChecked(self.close_to_tray)
+        act_tray.triggered.connect(self.set_close_to_tray)
+        self._tray_toggle_act_check = act_tray
+        menu.addAction("Sair").triggered.connect(self._tray_quit)
+
+        tray.setContextMenu(menu)
+        tray.activated.connect(self._on_tray_activated)
+        self._tray = tray
+        self._update_tray_tooltip()
+        tray.show()
+        self.panel.set_tray_available(True)
+
+    def _on_tray_activated(self, reason):
+        if reason in (QSystemTrayIcon.ActivationReason.Trigger, QSystemTrayIcon.ActivationReason.DoubleClick):
+            self._tray_restore()
+
+    def _tray_restore(self):
+        if self.isMinimized():
+            self.showNormal()
+        else:
+            self.show()
+        self.raise_()
+        self.activateWindow()
+
+    def _tray_quit(self):
+        self._quitting = True
+        if self.isVisible():
+            self.close()
+        else:
+            self._shutdown()
+            app = QApplication.instance()
+            if app is not None:
+                app.quit()
+
+    def set_close_to_tray(self, flag):
+        flag = bool(flag) and self._tray is not None
+        self.close_to_tray = flag
+        self.state["close_to_tray"] = flag
+        self.panel.set_close_to_tray(flag)
+        act = getattr(self, "_tray_toggle_act_check", None)
+        if act is not None:
+            act.blockSignals(True)
+            act.setChecked(flag)
+            act.blockSignals(False)
+        self.titlebar.btn_close.setToolTip("Fechar para bandeja" if flag else "Fechar")
+        self._save()
+
+    def _update_tray_tooltip(self):
+        tray = getattr(self, "_tray", None)
+        if tray is None:
+            return
+        if 0 <= self.current < len(self.tracks):
+            tr = self.tracks[self.current]
+            tray.setToolTip(f"{APP_NAME} — {tr.title}\n{tr.display_artist}")
+        else:
+            tray.setToolTip(f"{APP_NAME} — player de música offline")
 
     # ----------------------------------------------------------- window/UI
     def _on_backdrop(self):
@@ -1057,6 +1335,7 @@ class MainWindow(QWidget):
         self.content_layout.setContentsMargins(*((12, 0, 12, 12) if mx else (0, 0, 0, 0)))
         self.titlebar.layout().setContentsMargins(*((18, 0, 8, 0) if mx else (8, 0, 0, 0)))
         self._place_panel()
+        self._place_eq_panel()
         self.update()
 
     def toggle_max(self):
@@ -1076,6 +1355,8 @@ class MainWindow(QWidget):
             self.backdrop.render(self.width(), self.height(), self.devicePixelRatioF())
         if hasattr(self, "panel"):
             self._place_panel()
+        if hasattr(self, "dock") and hasattr(self, "eq_panel"):
+            self._place_eq_panel()
         self.update()
 
     def showEvent(self, event):
@@ -1085,6 +1366,7 @@ class MainWindow(QWidget):
     def _after_show(self):
         self.backdrop.render(self.width(), self.height(), self.devicePixelRatioF())
         self._place_panel()
+        self._place_eq_panel()
         self.update()
         for panel in self.findChildren(GlassPanel):
             panel.update()
@@ -1102,12 +1384,12 @@ class MainWindow(QWidget):
         p.setClipPath(clip)
         if not self.backdrop.raw.isNull():
             p.drawPixmap(0, 0, self.backdrop.raw)
-        for panel in (self.sidebar, self.now_card, self.dock, self.panel):
+        for panel in (self.sidebar, self.now_card, self.dock, self.panel, self.eq_panel):
             if not panel.isVisible():
                 continue
             tl = panel.mapTo(self, QPoint(0, 0))
             rect = QRectF(tl.x(), tl.y(), panel.width(), panel.height())
-            if panel is self.panel:
+            if panel is self.panel or panel is self.eq_panel:
                 draw_soft_shadow(p, rect, 24, spread=30, dy=12, alpha=0.5, steps=14)
             else:
                 draw_soft_shadow(p, rect, panel.radius, spread=18, dy=8,
@@ -1182,13 +1464,20 @@ class MainWindow(QWidget):
     # ------------------------------------------------------- global events
     def eventFilter(self, obj, event):
         et = event.type()
-        if et == QEvent.MouseButtonPress and self.panel.isVisible():
+        if et == QEvent.MouseButtonPress:
             gp = event.globalPosition().toPoint()
-            in_panel = self.panel.rect().contains(self.panel.mapFromGlobal(gp))
-            b = self.titlebar.btn_custom
-            in_btn = b.rect().contains(b.mapFromGlobal(gp))
-            if not in_panel and not in_btn:
-                self.hide_panel()
+            if self.panel.isVisible():
+                in_panel = self.panel.rect().contains(self.panel.mapFromGlobal(gp))
+                b = self.titlebar.btn_custom
+                in_btn = b.rect().contains(b.mapFromGlobal(gp))
+                if not in_panel and not in_btn:
+                    self.hide_panel()
+            if self.eq_panel.isVisible():
+                in_eq = self.eq_panel.rect().contains(self.eq_panel.mapFromGlobal(gp))
+                b = self.btn_eq
+                in_btn = b.rect().contains(b.mapFromGlobal(gp))
+                if not in_eq and not in_btn:
+                    self.hide_eq_panel()
         elif et == QEvent.KeyPress:
             if (not self.isActiveWindow() or QApplication.activePopupWidget() is not None
                     or QApplication.activeModalWidget() not in (None, self)):
@@ -1200,6 +1489,7 @@ class MainWindow(QWidget):
             mods = event.modifiers()
             ctrl = bool(mods & Qt.ControlModifier)
             shift = bool(mods & Qt.ShiftModifier)
+            alt = bool(mods & Qt.AltModifier)
             if key == Qt.Key_Space:
                 self.toggle_play()
                 return True
@@ -1209,15 +1499,28 @@ class MainWindow(QWidget):
             if key == Qt.Key_Right:
                 self._nudge(5000)
                 return True
-            if key == Qt.Key_S and not ctrl and not (mods & Qt.AltModifier):
+            if key == Qt.Key_Up and not ctrl and not alt:
+                self._change_volume(0.05)
+                return True
+            if key == Qt.Key_Down and not ctrl and not alt:
+                self._change_volume(-0.05)
+                return True
+            if key == Qt.Key_S and not ctrl and not alt:
                 self.toggle_shuffle()
                 return True
-            if key == Qt.Key_M and not ctrl and not (mods & Qt.AltModifier):
+            if key == Qt.Key_M and not ctrl and not alt:
                 self.toggle_mute()
                 return True
-            if key == Qt.Key_Escape and self.panel.isVisible():
-                self.hide_panel()
+            if key == Qt.Key_E and not ctrl and not alt:
+                self.toggle_eq_panel()
                 return True
+            if key == Qt.Key_Escape:
+                if self.panel.isVisible():
+                    self.hide_panel()
+                    return True
+                if self.eq_panel.isVisible():
+                    self.hide_eq_panel()
+                    return True
             if key == Qt.Key_F and ctrl:
                 self.search.edit.setFocus()
                 self.search.edit.selectAll()
@@ -1246,6 +1549,12 @@ class MainWindow(QWidget):
         self.state["photos"] = list(self.photos)
         self.state["photo_index"] = self.photo_index
         self.state["opacity"] = self.opacity
+        self.state["eq_preset"] = self.eq_preset
+        self.state["eq_gains"] = [float(g) for g in self.eq_gains]
+        self.state["close_to_tray"] = bool(self.close_to_tray)
+        self.state["tray_hint_shown"] = bool(self.tray_hint_shown)
+        self.state["fx"] = 2
+        self.state["volume_v2"] = True
         if 0 <= self.current < len(self.tracks):
             self.state["last_track"] = self.tracks[self.current].path
         else:
@@ -1254,21 +1563,53 @@ class MainWindow(QWidget):
             self.state["size"] = [self.width(), self.height()]
         self.store.save(self.state)
 
-    def closeEvent(self, event):
+    def _shutdown(self):
+        if self._shutdown_done:
+            return
+        self._shutdown_done = True
         self._save()
-        try:
-            self.player.stop()
-        except Exception:
-            pass
         if self._worker is not None:
             try:
                 self._worker.wait(1500)
             except Exception:
                 pass
+        try:
+            self.engine.shutdown()
+        except Exception:
+            pass
+        if self._tray is not None:
+            try:
+                self._tray.hide()
+            except Exception:
+                pass
         app = QApplication.instance()
         if app is not None:
             app.removeEventFilter(self)
-        super().closeEvent(event)
+
+    def closeEvent(self, event):
+        can_tray = (self.close_to_tray and self._tray is not None
+                    and QSystemTrayIcon.isSystemTrayAvailable())
+        if not self._quitting and can_tray:
+            event.ignore()
+            self._save()
+            self.hide()
+            if not self.tray_hint_shown:
+                self.tray_hint_shown = True
+                self.state["tray_hint_shown"] = True
+                try:
+                    self._tray.showMessage(
+                        APP_NAME,
+                        "O Lumen continua tocando na bandeja. Clique no ícone para reabrir.",
+                        QSystemTrayIcon.MessageIcon.Information, 5000)
+                except Exception:
+                    pass
+                self._save()
+            return
+        self._shutdown()
+        event.accept()
+        app = QApplication.instance()
+        if app is not None:
+            QTimer.singleShot(0, app.quit)
 
 
 def _selftest(out_path):
@@ -1294,18 +1635,20 @@ def _selftest(out_path):
             v = int(0.25 * 32767 * math.sin(2 * math.pi * 330 * i / sr))
             frames += struct.pack("<h", v)
         w.writeframes(bytes(frames))
-    player = QMediaPlayer()
-    audio = QAudioOutput()
-    audio.setVolume(0.5)
-    player.setAudioOutput(audio)
+    engine = AudioEngine()
+    engine.set_volume(0.8)
+    engine.set_eq(EQ_PRESET_GAINS["rock"])
+    player = engine.player
     player.setSource(QUrl.fromLocalFile(wav))
     player.play()
     t0 = time.time()
     max_pos = 0
+    sink_active_seen = False
     while time.time() - t0 < 2.5:
         app.processEvents()
         time.sleep(0.02)
         max_pos = max(max_pos, player.position())
+        sink_active_seen = sink_active_seen or engine.output_active()
     dur = player.duration()
     res = {
         "state": str(player.playbackState()),
@@ -1313,13 +1656,18 @@ def _selftest(out_path):
         "duration_ms": dur,
         "error": str(player.error()),
         "error_string": player.errorString(),
+        "engine": "AudioEngine",
+        "buffers": int(engine.buffers_received),
+        "sink_active": bool(sink_active_seen),
+        "buffered_ms": round(engine.buffered_ms(), 1),
     }
-    player.stop()
+    engine.shutdown()
     try:
         os.remove(wav)
     except OSError:
         pass
-    ok = "PlayingState" in res["state"] and max_pos > 300 and dur > 2500
+    ok = ("PlayingState" in res["state"] and max_pos > 300 and dur > 2500
+          and res["buffers"] > 0)
     res["ok"] = ok
     try:
         with open(out_path, "w", encoding="utf-8") as f:
@@ -1337,6 +1685,7 @@ def main():
     QApplication.setApplicationName(APP_NAME)
     QApplication.setOrganizationName(APP_NAME)
     app = QApplication(sys.argv)
+    app.setQuitOnLastWindowClosed(False)
     theme.init_fonts()
     icon_file = resource_path(os.path.join("assets", "icon.ico"))
     if os.path.exists(icon_file):
