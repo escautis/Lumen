@@ -2,10 +2,12 @@
 
 import base64
 import codecs
+import difflib
 import json
 import os
 import re
 import shutil
+import unicodedata
 import uuid
 from collections import OrderedDict
 from dataclasses import dataclass, field
@@ -295,18 +297,201 @@ def read_lrc(path):
         return None
 
 
-def lyrics_for(audio_path):
-    """Find `<audio name>.lrc` (case-insensitive) in the audio file's folder."""
-    try:
-        folder = os.path.dirname(audio_path)
+# Names of .lrc files rarely match the audio file name exactly (downloads add
+# suffixes such as "_private", "(MP3_160K)", "(Official Music Video)" or use
+# full-width / mathematical unicode letters). Normalize both sides and keep a
+# per-folder index with a conservative fuzzy fallback.
+_LRC_BRACKET_RE = re.compile(r"[\(\[\{][^\)\]\}]*[\)\]\}]")
+_LRC_NOISE_TOKENS = frozenset({
+    "official", "oficial", "video", "music", "lyrics", "lyric", "audio",
+    "visualizer", "legendado", "legenda", "traducao", "traducoes", "portugues",
+    "portuguesa", "portugueses", "clipe", "hd", "4k", "8k", "remaster",
+    "remastered", "slowed", "reverb", "premiere", "estreia", "copyright",
+    "gratis", "free", "mp3", "160k", "128k", "320k", "tiktok", "edit", "edicao",
+    "shorts", "vertical", "full", "song",
+})
+_LRC_BRACKET_FILLER = _LRC_NOISE_TOKENS | frozenset({
+    "em", "no", "na", "de", "do", "da", "e", "en", "the", "a", "o", "with", "com",
+})
+_FUZZY_RATIO = 0.92
+_FUZZY_CONTAINMENT = 0.85
+_FUZZY_MIN_RATIO = 0.72
+_FUZZY_MIN_TOKENS = 3
+_FUZZY_MAX_PAIRS = 400000
+
+
+def _strip_noise_brackets(s):
+    def repl(m):
+        inner = m.group(0)[1:-1]
+        toks = re.findall(r"[a-z0-9]+", inner)
+        if not toks:
+            return " "
+        if any(t in _LRC_NOISE_TOKENS for t in toks):
+            return " "
+        if all(t in _LRC_BRACKET_FILLER for t in toks):
+            return " "
+        return m.group(0)
+
+    prev = None
+    while prev != s:
+        prev = s
+        s = _LRC_BRACKET_RE.sub(repl, s)
+    return s
+
+
+def normalize_song_name(name):
+    """Normalize a track/lyrics file stem so equivalent names collide."""
+    s = unicodedata.normalize("NFKD", str(name or ""))
+    s = "".join(ch for ch in s if not unicodedata.combining(ch)).casefold()
+    s = s.replace("_private", " ").replace("_ign", " ")
+    s = _strip_noise_brackets(s)
+    s = re.sub(r"\bmp3[_\s-]*\d+k?\b", " ", s)
+    s = re.sub(r"^\s*\d{1,2}\s*[-._)\]]\s+", " ", s)
+    s = re.sub(r"\b(?:feat|ft|featuring)\b\.?\s+.*$", " ", s)
+    s = re.sub(r"\bno\.?\s*\d+\b", " ", s)
+    s = re.sub(r"[^0-9a-z]+", " ", s)
+    toks = [t for t in s.split() if t not in _LRC_NOISE_TOKENS]
+    out = []
+    for t in toks:
+        if not out or out[-1] != t:
+            out.append(t)
+    return " ".join(out)
+
+
+def _token_containment(a, b):
+    ta, tb = set(a.split()), set(b.split())
+    if not ta or not tb:
+        return 0.0, 0
+    small, big = (ta, tb) if len(ta) <= len(tb) else (tb, ta)
+    return len(small & big) / float(len(small)), len(small)
+
+
+class _LyricsFolder:
+    """Cached listing + normalized matching tables for one directory."""
+
+    def __init__(self, folder):
+        self.folder = folder
+        self.mtime = None
+        self.by_key = {}
+        self.stem_map = {}
+        self.fuzzy = {}
+        self._built = False
+
+    def refresh_if_needed(self):
+        try:
+            mtime = os.stat(self.folder).st_mtime_ns
+        except OSError:
+            mtime = None
+        if not self._built or mtime != self.mtime:
+            self._build(mtime)
+
+    def _build(self, mtime):
+        self.mtime = mtime
+        self.by_key = {}
+        self.stem_map = {}
+        self.fuzzy = {}
+        self._built = True
+        try:
+            names = sorted(os.listdir(self.folder))
+        except OSError:
+            return
+        audio_keys = set()
+        lrc_entries = []
+        for name in names:
+            low = name.lower()
+            stem, ext = os.path.splitext(name)
+            if ext.lower() == ".lrc":
+                key = normalize_song_name(stem)
+                path = os.path.join(self.folder, name)
+                lrc_entries.append((key, stem.casefold(), path))
+                self.stem_map[stem.casefold()] = path
+                self.by_key.setdefault(key, []).append(path)
+            elif ext.lower() in AUDIO_EXTS:
+                audio_keys.add(normalize_song_name(stem))
+        unmatched_audio = [k for k in audio_keys if k and k not in self.by_key]
+        unmatched_lrc = [k for k in self.by_key if k and k not in audio_keys]
+        if (not unmatched_audio or not unmatched_lrc
+                or len(unmatched_audio) * len(unmatched_lrc) > _FUZZY_MAX_PAIRS):
+            return
+        pairs = []
+        for mk in unmatched_audio:
+            for lk in unmatched_lrc:
+                ratio = difflib.SequenceMatcher(None, mk, lk).ratio()
+                ct, nmin = _token_containment(mk, lk)
+                if nmin < 2:
+                    continue
+                strong = (nmin >= _FUZZY_MIN_TOKENS and ratio >= _FUZZY_RATIO)
+                near = (nmin == 2 and ratio >= 0.95)
+                if strong or near or (nmin >= _FUZZY_MIN_TOKENS and ct >= _FUZZY_CONTAINMENT
+                                      and ratio >= _FUZZY_MIN_RATIO):
+                    pairs.append((ratio + ct, ratio, mk, lk))
+        pairs.sort(reverse=True)
+        used_audio = set()
+        used_lrc = set()
+        for _score, _ratio, mk, lk in pairs:
+            if mk in used_audio or lk in used_lrc:
+                continue
+            used_audio.add(mk)
+            used_lrc.add(lk)
+            self.fuzzy[mk] = self.by_key[lk][0]
+
+    def find(self, audio_path):
+        self.refresh_if_needed()
         stem = os.path.splitext(os.path.basename(audio_path))[0]
-        target = (stem + ".lrc").casefold()
-        for name in os.listdir(folder):
-            if name.casefold() == target:
-                return read_lrc(os.path.join(folder, name))
+        direct = self.stem_map.get(stem.casefold())
+        if direct is not None:
+            return direct
+        key = normalize_song_name(stem)
+        if not key:
+            return None
+        paths = self.by_key.get(key)
+        if paths:
+            return paths[0]
+        return self.fuzzy.get(key)
+
+
+_LYRICS_FOLDERS = {}
+_lyrics_cache = OrderedDict()
+
+
+def _read_lrc_cached(path):
+    try:
+        st = os.stat(path)
+        key = (path, st.st_mtime_ns, st.st_size)
     except OSError:
         return None
-    return None
+    hit = _lyrics_cache.get(key)
+    if hit is not None:
+        _lyrics_cache.move_to_end(key)
+        return hit[0]
+    lyrics = read_lrc(path)
+    _lyrics_cache[key] = (lyrics,)
+    while len(_lyrics_cache) > 48:
+        _lyrics_cache.popitem(last=False)
+    return lyrics
+
+
+def lyrics_for(audio_path):
+    """Find the matching `.lrc` for an audio file in its folder (robust matching)."""
+    try:
+        folder = os.path.abspath(os.path.dirname(audio_path))
+    except Exception:
+        return None
+    if not os.path.isdir(folder):
+        return None
+    idx = _LYRICS_FOLDERS.get(folder)
+    if idx is None:
+        idx = _LyricsFolder(folder)
+        _LYRICS_FOLDERS[folder] = idx
+        while len(_LYRICS_FOLDERS) > 12:
+            _LYRICS_FOLDERS.pop(next(iter(_LYRICS_FOLDERS)))
+    try:
+        path = idx.find(audio_path)
+    except Exception:
+        path = None
+    if not path:
+        return None
+    return _read_lrc_cached(path)
 
 
 class Store:
@@ -331,16 +516,19 @@ class Store:
             "opacity": DEFAULT_OPACITY,
             "last_track": None,
             "size": [1180, 740],
-            "fx": 2,
+            "fx": 3,
             "volume_v2": True,
             "eq_preset": "flat",
             "eq_gains": [0.0, 0.0, 0.0, 0.0, 0.0],
             "close_to_tray": True,
             "tray_hint_shown": False,
+            "accent_color": "",
+            "border_tint": 0.20,
         }
 
     def load(self):
         from .audio import (EQ_PRESET_GAINS, EQ_PRESET_KEYS, clamp_gains, legacy_volume_to_new)
+        from .theme import DEFAULT_TINT, MAX_TINT, normalize_accent
         data = self.defaults()
         raw = {}
         try:
@@ -396,6 +584,12 @@ class Store:
         data["muted"] = bool(data.get("muted"))
         data["close_to_tray"] = bool(data.get("close_to_tray", True))
         data["tray_hint_shown"] = bool(data.get("tray_hint_shown", False))
+        data["accent_color"] = normalize_accent(data.get("accent_color", ""))
+        try:
+            tint = float(data.get("border_tint", DEFAULT_TINT))
+        except Exception:
+            tint = DEFAULT_TINT
+        data["border_tint"] = max(0.0, min(MAX_TINT, tint))
 
         # one-time migrations from 1.0.x state files
         if raw:
@@ -408,7 +602,7 @@ class Store:
             if fx < 2:
                 data["opacity"] = max(data["opacity"], 0.86)
         data["volume_v2"] = True
-        data["fx"] = 2
+        data["fx"] = 3
 
         preset = data.get("eq_preset")
         if preset not in EQ_PRESET_KEYS:

@@ -1,12 +1,13 @@
 """Lumen - offline music player with liquid-glass UI."""
 
+import ctypes
 import os
 import random
 import sys
 import time
 
 from PySide6.QtCore import (QEvent, QPoint, QPointF, QRectF, QSize, Qt, QThread, QTimer, QUrl, Signal)
-from PySide6.QtGui import (QColor, QCursor, QGuiApplication, QIcon, QLinearGradient, QPainter,
+from PySide6.QtGui import (QBrush, QColor, QCursor, QGuiApplication, QIcon, QLinearGradient, QPainter,
                            QPainterPath, QPen, QPixmap)
 from PySide6.QtMultimedia import QMediaPlayer
 from PySide6.QtWidgets import (QApplication, QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit,
@@ -169,7 +170,12 @@ class MainWindow(QWidget):
         self.store = store
         self.state = state
         self.theme_name = state["theme"]
-        theme.set_theme(self.theme_name)
+        self.accent_color = theme.normalize_accent(state.get("accent_color", ""))
+        try:
+            self.border_tint = max(0.0, min(theme.MAX_TINT, float(state.get("border_tint", theme.DEFAULT_TINT))))
+        except Exception:
+            self.border_tint = theme.DEFAULT_TINT
+        theme.set_theme(self.theme_name, self.accent_color, self.border_tint)
 
         self.tracks = []
         for p in state["tracks"]:
@@ -192,6 +198,7 @@ class MainWindow(QWidget):
         self.close_to_tray = bool(state.get("close_to_tray", True))
         self._quitting = False
         self._shutdown_done = False
+        self._native_hidden = False
         self._tray = None
         self._tray_menu = None
         self._tray_toggle_act = None
@@ -228,6 +235,10 @@ class MainWindow(QWidget):
         self.backdrop.theme_name = self.theme_name
         self.backdrop.opacity = self.opacity
         self.backdrop.changed.connect(self._on_backdrop)
+        self._resize_backdrop_timer = QTimer(self)
+        self._resize_backdrop_timer.setSingleShot(True)
+        self._resize_backdrop_timer.setInterval(30)
+        self._resize_backdrop_timer.timeout.connect(self._render_backdrop_after_resize)
 
         self._build_ui()
         self._eq_timer = QTimer(self)
@@ -284,6 +295,8 @@ class MainWindow(QWidget):
         self.panel.opacityChanged.connect(self._on_opacity_changed)
         self.panel.themePicked.connect(self.set_theme_name)
         self.panel.closeBehaviorPicked.connect(self.set_close_to_tray)
+        self.panel.accentPicked.connect(self.set_accent_color)
+        self.panel.borderTintChanged.connect(self.set_border_tint)
         self.panel.closeRequested.connect(self.hide_panel)
 
         self.eq_panel = EQPanel(self.backdrop, self)
@@ -508,6 +521,8 @@ class MainWindow(QWidget):
         self.panel.set_opacity(self.opacity)
         self.panel.set_theme_name(self.theme_name)
         self.panel.set_close_to_tray(self.close_to_tray)
+        self.panel.set_accent(self.accent_color)
+        self.panel.set_border_tint(self.border_tint)
 
     def _apply_state_to_controls(self):
         self.vol_slider.set_value(self.volume)
@@ -1181,8 +1196,27 @@ class MainWindow(QWidget):
         self.theme_name = name
         self._apply_theme(save=True)
 
+    def set_accent_color(self, value):
+        val = theme.normalize_accent(value)
+        if val == self.accent_color:
+            return
+        self.accent_color = val
+        self._apply_theme(save=True)
+
+    def set_border_tint(self, value):
+        try:
+            v = max(0.0, min(theme.MAX_TINT, float(value)))
+        except Exception:
+            return
+        if abs(v - self.border_tint) < 1e-4:
+            return
+        self.border_tint = v
+        self._apply_theme(save=False)
+        self.state["border_tint"] = self.border_tint
+        self._schedule_save()
+
     def _apply_theme(self, save=True):
-        theme.set_theme(self.theme_name)
+        theme.set_theme(self.theme_name, self.accent_color, self.border_tint)
         self.backdrop.set_theme(self.theme_name)
         self.titlebar.btn_theme._icon = "sun" if self.theme_name == "dark" else "moon"
         self.titlebar.btn_theme.setToolTip("Mudar para tema claro" if self.theme_name == "dark"
@@ -1190,6 +1224,8 @@ class MainWindow(QWidget):
         self.titlebar.btn_theme.update()
         apply_theme(self)
         self.panel.set_theme_name(self.theme_name)
+        self.panel.set_accent(self.accent_color)
+        self.panel.set_border_tint(self.border_tint)
         self.panel.update()
         if hasattr(self, "eq_panel"):
             self.eq_panel.update()
@@ -1199,6 +1235,8 @@ class MainWindow(QWidget):
         self.update()
         if save:
             self.state["theme"] = self.theme_name
+            self.state["accent_color"] = self.accent_color
+            self.state["border_tint"] = self.border_tint
             self._save()
 
     # ------------------------------------------------------------------ tray
@@ -1234,7 +1272,7 @@ class MainWindow(QWidget):
             f"QMenu{{background:{rgba(bg)};color:{rgba(t.text)};border:1px solid {rgba(t.border_b)};"
             f"border-radius:12px;padding:6px;}}"
             f"QMenu::item{{padding:7px 24px 7px 14px;border-radius:8px;background:transparent;}}"
-            f"QMenu::item:selected{{background:{rgba(hover)};color:{'#ffffff' if t.dark else rgba(t.text)};}}"
+            f"QMenu::item:selected{{background:{rgba(hover)};color:{rgba(t.on_accent) if t.dark else rgba(t.text)};}}"
             f"QMenu::item:disabled{{color:{rgba(t.text3)};}}"
             f"QMenu::separator{{height:1px;background:{rgba(t.border_b)};margin:5px 8px;}}"
             f"QMenu::indicator{{width:10px;height:10px;border-radius:5px;}}"
@@ -1282,7 +1320,43 @@ class MainWindow(QWidget):
         if reason in (QSystemTrayIcon.ActivationReason.Trigger, QSystemTrayIcon.ActivationReason.DoubleClick):
             self._tray_restore()
 
+    def _use_native_hide(self):
+        try:
+            return (sys.platform == "win32"
+                    and QGuiApplication.platformName() == "windows"
+                    and os.environ.get("QT_QPA_PLATFORM", "windows") in ("", "windows"))
+        except Exception:
+            return False
+
+    def _hide_to_tray(self):
+        """Hide the window without freezing audio.
+
+        Qt's QWidget.hide() on a frameless layered window can block for hundreds
+        of milliseconds while holding the GIL, which starves the audio thread.
+        The native ShowWindow call releases the GIL, so playback keeps feeding.
+        """
+        if self._use_native_hide():
+            try:
+                hwnd = int(self.winId())
+                ctypes.windll.user32.ShowWindow(hwnd, 0)  # SW_HIDE
+                self._native_hidden = True
+                return
+            except Exception:
+                self._native_hidden = False
+        self.hide()
+
     def _tray_restore(self):
+        if self._native_hidden:
+            try:
+                hwnd = int(self.winId())
+                ctypes.windll.user32.ShowWindow(hwnd, 5)  # SW_SHOW
+            except Exception:
+                pass
+            self._native_hidden = False
+            self.raise_()
+            self.activateWindow()
+            self.update()
+            return
         if self.isMinimized():
             self.showNormal()
         else:
@@ -1292,6 +1366,13 @@ class MainWindow(QWidget):
 
     def _tray_quit(self):
         self._quitting = True
+        if self._native_hidden:
+            self._native_hidden = False
+            self._shutdown()
+            app = QApplication.instance()
+            if app is not None:
+                app.quit()
+            return
         if self.isVisible():
             self.close()
         else:
@@ -1352,18 +1433,27 @@ class MainWindow(QWidget):
     def resizeEvent(self, event):
         super().resizeEvent(event)
         if hasattr(self, "backdrop"):
-            self.backdrop.render(self.width(), self.height(), self.devicePixelRatioF())
+            if hasattr(self, "_resize_backdrop_timer") and self.isVisible():
+                self._resize_backdrop_timer.start()
+            else:
+                self.backdrop.render(self.width(), self.height(), self.devicePixelRatioF())
         if hasattr(self, "panel"):
             self._place_panel()
         if hasattr(self, "dock") and hasattr(self, "eq_panel"):
             self._place_eq_panel()
         self.update()
 
+    def _render_backdrop_after_resize(self):
+        self.backdrop.render(self.width(), self.height(), self.devicePixelRatioF())
+        self._on_backdrop()
+
     def showEvent(self, event):
         super().showEvent(event)
         QTimer.singleShot(0, self._after_show)
 
     def _after_show(self):
+        if hasattr(self, "_resize_backdrop_timer"):
+            self._resize_backdrop_timer.stop()
         self.backdrop.render(self.width(), self.height(), self.devicePixelRatioF())
         self._place_panel()
         self._place_eq_panel()
@@ -1383,7 +1473,12 @@ class MainWindow(QWidget):
         p.save()
         p.setClipPath(clip)
         if not self.backdrop.raw.isNull():
-            p.drawPixmap(0, 0, self.backdrop.raw)
+            raw = self.backdrop.raw
+            if raw.width() != int(round(self.width() * raw.devicePixelRatio())) or \
+                    raw.height() != int(round(self.height() * raw.devicePixelRatio())):
+                p.drawPixmap(QRectF(0, 0, self.width(), self.height()), raw, QRectF(raw.rect()))
+            else:
+                p.drawPixmap(0, 0, raw)
         for panel in (self.sidebar, self.now_card, self.dock, self.panel, self.eq_panel):
             if not panel.isVisible():
                 continue
@@ -1465,6 +1560,8 @@ class MainWindow(QWidget):
     def eventFilter(self, obj, event):
         et = event.type()
         if et == QEvent.MouseButtonPress:
+            if QApplication.activeModalWidget() is not None:
+                return super().eventFilter(obj, event)
             gp = event.globalPosition().toPoint()
             if self.panel.isVisible():
                 in_panel = self.panel.rect().contains(self.panel.mapFromGlobal(gp))
@@ -1553,7 +1650,9 @@ class MainWindow(QWidget):
         self.state["eq_gains"] = [float(g) for g in self.eq_gains]
         self.state["close_to_tray"] = bool(self.close_to_tray)
         self.state["tray_hint_shown"] = bool(self.tray_hint_shown)
-        self.state["fx"] = 2
+        self.state["accent_color"] = self.accent_color
+        self.state["border_tint"] = float(self.border_tint)
+        self.state["fx"] = 3
         self.state["volume_v2"] = True
         if 0 <= self.current < len(self.tracks):
             self.state["last_track"] = self.tracks[self.current].path
@@ -1592,7 +1691,7 @@ class MainWindow(QWidget):
         if not self._quitting and can_tray:
             event.ignore()
             self._save()
-            self.hide()
+            self._hide_to_tray()
             if not self.tray_hint_shown:
                 self.tray_hint_shown = True
                 self.state["tray_hint_shown"] = True

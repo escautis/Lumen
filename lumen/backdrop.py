@@ -78,8 +78,17 @@ class Backdrop(QObject):
         self._timer = QTimer(self)
         self._timer.setInterval(SLIDE_MS)
         self._timer.timeout.connect(self._auto_next)
+        self._refresh_timer = QTimer(self)
+        self._refresh_timer.setSingleShot(True)
+        self._refresh_timer.setInterval(16)
+        self._refresh_timer.timeout.connect(self._refresh)
 
     # ---- configuration -------------------------------------------------
+    def _schedule_refresh(self, delay=16):
+        if self._size[0] <= 0 or self._size[1] <= 0:
+            return
+        self._refresh_timer.start(int(delay))
+
     def set_theme(self, name):
         if name == self.theme_name:
             return
@@ -91,7 +100,7 @@ class Backdrop(QObject):
         if abs(value - self.opacity) < 1e-4:
             return
         self.opacity = value
-        self._refresh()
+        self._schedule_refresh(16)
 
     def set_photos(self, photos, index=0, animate=False):
         self.photos = list(photos)
@@ -159,9 +168,10 @@ class Backdrop(QObject):
 
     def _on_fade(self, value):
         self._blend = float(value)
-        self._refresh()
+        self._schedule_refresh(20)
 
     def _on_fade_done(self):
+        self._refresh_timer.stop()
         self._blend = 1.0
         self._prev_path = None
         self._anim = None

@@ -4,12 +4,17 @@ QMediaPlayer decodes with the bundled FFmpeg backend and emits PCM through
 QAudioBufferOutput. We process the PCM (5-band FIR equalizer + perceptual
 volume curve) and push it to a QAudioSink. This is what makes the equalizer
 and the quieter 0-100% volume work without any external dependency.
+
+All decoding, DSP and feeding run on a dedicated audio thread (`AudioEngine`
+is a thin facade for the GUI thread), so stalls in the UI - hiding the window
+to the tray, resizing, opening dialogs - never interrupt playback.
 """
 
 import math
+import time
 
 import numpy as np
-from PySide6.QtCore import QObject, QTimer
+from PySide6.QtCore import QMetaObject, QObject, QThread, QTimer, QUrl, Signal, Slot, Qt
 from PySide6.QtMultimedia import (QAudioBufferOutput, QAudioFormat, QAudioSink, QMediaDevices,
                                   QMediaPlayer, QtAudio)
 
@@ -40,6 +45,7 @@ _EQ_N = 8192
 _EQ_TAPS = 4097
 FILTER_DELAY_MS = 46.0  # group delay of the FIR at 44.1 kHz
 _EQ_WINDOW = np.blackman(_EQ_TAPS)
+_POS_TICK_S = 0.045  # how often the audio thread refreshes the cached position
 
 _SF_ENUM = {
     "Int16": QAudioFormat.SampleFormat.Int16,
@@ -169,16 +175,22 @@ def _soft_limit(x):
     return np.where(ax > 0.8, np.sign(x) * lim, x).astype(np.float32, copy=False)
 
 
-class AudioEngine(QObject):
-    """Wraps QMediaPlayer; use `.player` for playback control."""
+class _AudioCore(QObject):
+    """Lives on the audio thread: owns the media player, DSP pipeline and sink."""
 
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self.player = QMediaPlayer(self)
-        self._bufout = QAudioBufferOutput(self)
-        self._bufout.audioBufferReceived.connect(self._on_buffer)
-        self.player.setAudioBufferOutput(self._bufout)
-        self.player.playbackStateChanged.connect(self._on_state)
+    positionChanged = Signal(int)
+    durationChanged = Signal(int)
+    playbackStateChanged = Signal(object)
+    mediaStatusChanged = Signal(object)
+    errorOccurred = Signal(object, str)
+    positionTick = Signal(int)
+
+    def __init__(self):
+        super().__init__()
+        self.player = None
+        self._bufout = None
+        self._timer = None
+        self._started = False
 
         self._volume = 0.8
         self._muted = False
@@ -206,32 +218,142 @@ class AudioEngine(QObject):
 
         self._sink = None
         self._io = None
-        self._device = None
         self._paused = False
         self.buffers_received = 0
+        self._snapshot_ms = 0.0
+        self._active = False
+        self._last_tick = 0.0
 
-        self._timer = QTimer(self)
-        self._timer.setInterval(8)
-        self._timer.timeout.connect(self._feed)
-        self._timer.start()
+    # ---- lifecycle (audio thread) --------------------------------------
+    @Slot()
+    def start(self):
+        if self._started:
+            return
+        self._started = True
+        try:
+            self.player = QMediaPlayer()
+            self._bufout = QAudioBufferOutput()
+            self._bufout.audioBufferReceived.connect(self._on_buffer)
+            self.player.setAudioBufferOutput(self._bufout)
+            self.player.playbackStateChanged.connect(self._relay_state)
+            self.player.positionChanged.connect(self._relay_position)
+            self.player.durationChanged.connect(self._relay_duration)
+            self.player.mediaStatusChanged.connect(self._relay_status)
+            self.player.errorOccurred.connect(self._relay_error)
+            self._timer = QTimer(self)
+            self._timer.setInterval(8)
+            self._timer.timeout.connect(self._feed)
+            self._timer.start()
+        except Exception:
+            pass
 
-    # ---- controls ------------------------------------------------------
-    def set_volume(self, volume):
+    def _relay_position(self, ms):
+        self.positionChanged.emit(int(ms))
+
+    def _relay_duration(self, ms):
+        self.durationChanged.emit(int(ms))
+
+    def _relay_state(self, state):
+        self._on_state(state)
+        self.playbackStateChanged.emit(state)
+
+    def _relay_status(self, status):
+        self.mediaStatusChanged.emit(status)
+
+    def _relay_error(self, err, msg):
+        self.errorOccurred.emit(err, str(msg))
+
+    @Slot()
+    def shutdown_core(self):
+        if self._timer is not None:
+            try:
+                self._timer.stop()
+            except Exception:
+                pass
+        self._queue.clear()
+        sink = self._sink
+        self._sink = None
+        self._io = None
+        if sink is not None:
+            try:
+                sink.stop()
+                sink.deleteLater()
+            except Exception:
+                pass
+        try:
+            if self.player is not None:
+                self.player.stop()
+        except Exception:
+            pass
+        self._snapshot_ms = 0.0
+        self._active = False
+        self._started = False
+
+    # ---- command slots (audio thread) ----------------------------------
+    @Slot(object)
+    def _cmd_source(self, url):
+        if self.player is None:
+            return
+        try:
+            self.player.setSource(QUrl(url))
+        except Exception:
+            pass
+
+    @Slot()
+    def _cmd_play(self):
+        if self.player is not None:
+            try:
+                self.player.play()
+            except Exception:
+                pass
+
+    @Slot()
+    def _cmd_pause(self):
+        if self.player is not None:
+            try:
+                self.player.pause()
+            except Exception:
+                pass
+
+    @Slot()
+    def _cmd_stop(self):
+        if self.player is not None:
+            try:
+                self.player.stop()
+            except Exception:
+                pass
+
+    @Slot(int)
+    def _cmd_position(self, ms):
+        if self.player is not None:
+            try:
+                self.player.setPosition(int(ms))
+            except Exception:
+                pass
+
+    @Slot(float)
+    def _cmd_volume(self, volume):
         self._volume = max(0.0, min(1.0, float(volume)))
         self._sync_gain()
 
-    def set_muted(self, muted):
+    @Slot(bool)
+    def _cmd_muted(self, muted):
         self._muted = bool(muted)
         self._sync_gain()
 
-    def _sync_gain(self):
-        self._target_gain = 0.0 if self._muted else volume_gain(self._volume)
-
-    def set_eq(self, gains):
+    @Slot(object)
+    def _cmd_eq(self, gains):
         self._gains = clamp_gains(gains)
         if self._sr > 0:
             self._filt_target = self._design(self._gains, self._sr)
             self._filt_dirty = True
+
+    @Slot()
+    def _cmd_flush(self):
+        self.flush()
+
+    def _sync_gain(self):
+        self._target_gain = 0.0 if self._muted else volume_gain(self._volume)
 
     @staticmethod
     def _design(gains, sr):
@@ -252,7 +374,7 @@ class AudioEngine(QObject):
         if sink is not None:
             try:
                 sink.reset()
-                st = self.player.playbackState()
+                st = self.player.playbackState() if self.player is not None else None
                 self._paused = (st == QMediaPlayer.PlaybackState.PausedState)
                 if st == QMediaPlayer.PlaybackState.PlayingState:
                     self._io = sink.start()
@@ -260,42 +382,25 @@ class AudioEngine(QObject):
                     self._io = None
             except Exception:
                 self._io = None
+        self._update_snapshot()
 
-    def buffered_ms(self):
-        """Audio decoded/buffered but not heard yet (keeps lyrics in sync)."""
+    def _update_snapshot(self):
+        sink = self._sink
         if self._out_bytes_per_sec <= 0:
-            return 0.0
+            self._snapshot_ms = 0.0
+            self._active = False
+            return
         queued = len(self._queue)
         in_sink = 0
-        if self._sink is not None:
-            try:
-                in_sink = max(0, self._sink.bufferSize() - self._sink.bytesFree())
-            except Exception:
-                in_sink = 0
-        return (queued + in_sink) * 1000.0 / self._out_bytes_per_sec
-
-    def output_active(self):
-        try:
-            return self._sink is not None and self._sink.state() == QtAudio.State.ActiveState
-        except Exception:
-            return False
-
-    def shutdown(self):
-        self._timer.stop()
-        self._queue.clear()
-        sink = self._sink
-        self._sink = None
-        self._io = None
+        active = False
         if sink is not None:
             try:
-                sink.stop()
-                sink.deleteLater()
+                in_sink = max(0, sink.bufferSize() - sink.bytesFree())
+                active = (sink.state() == QtAudio.State.ActiveState)
             except Exception:
-                pass
-        try:
-            self.player.stop()
-        except Exception:
-            pass
+                in_sink = 0
+        self._snapshot_ms = (queued + in_sink) * 1000.0 / self._out_bytes_per_sec
+        self._active = bool(active)
 
     # ---- stream setup --------------------------------------------------
     def _setup_stream(self, fmt):
@@ -379,13 +484,14 @@ class AudioEngine(QObject):
         qfmt.setSampleFormat(_SF_ENUM[out_sf])
         try:
             sink = QAudioSink(dev, qfmt, self)
-            frames = max(2048, int(out_sr * 0.26))
+            frames = max(2048, int(out_sr * 0.30))
             sink.setBufferSize(frames * self._out_block)
             self._sink = sink
             self._io = sink.start()
         except Exception:
             self._sink = None
             self._io = None
+        self._update_snapshot()
 
     def _on_state(self, state):
         if state == QMediaPlayer.PlaybackState.PausedState:
@@ -394,6 +500,7 @@ class AudioEngine(QObject):
             self._paused = False
         sink = self._sink
         if sink is None:
+            self._update_snapshot()
             return
         try:
             if state == QMediaPlayer.PlaybackState.PausedState:
@@ -411,6 +518,7 @@ class AudioEngine(QObject):
                 self._io = None
         except Exception:
             pass
+        self._update_snapshot()
 
     # ---- processing ----------------------------------------------------
     def _on_buffer(self, buf):
@@ -442,6 +550,7 @@ class AudioEngine(QObject):
                     if drop > 0:
                         del self._queue[:drop]
         self._feed()
+        self._update_snapshot()
 
     def _process(self, frames):
         hop_n = _EQ_HOP
@@ -463,13 +572,13 @@ class AudioEngine(QObject):
             self._prev_hop = hop.copy()
 
             if self._filt_dirty:
-                self._filt += (self._filt_target - self._filt) * 0.5
-                if float(np.max(np.abs(self._filt_target - self._filt))) < 1e-3:
+                self._filt += (self._filt_target - self._filt) * 0.75
+                if float(np.max(np.abs(self._filt_target - self._filt))) < 2e-3:
                     self._filt = self._filt_target.copy()
                     self._filt_dirty = False
-            if abs(self._cur_gain - self._target_gain) > 1e-5:
-                self._cur_gain += (self._target_gain - self._cur_gain) * 0.5
-                if abs(self._target_gain - self._cur_gain) < 1e-4:
+            if abs(self._cur_gain - self._target_gain) > 1e-6:
+                self._cur_gain += (self._target_gain - self._cur_gain) * 0.7
+                if abs(self._target_gain - self._cur_gain) < 2e-4:
                     self._cur_gain = self._target_gain
 
             spec = np.fft.rfft(frame, axis=0)
@@ -509,24 +618,208 @@ class AudioEngine(QObject):
         return np.ascontiguousarray(frames, dtype=np.float32)
 
     def _feed(self):
-        if self._paused:
-            return
-        io = self._io
-        sink = self._sink
-        if io is None or sink is None or not self._queue:
-            return
         try:
-            free = sink.bytesFree()
-            if free <= 0:
-                return
-            n = min(int(free), len(self._queue))
-            n -= n % self._out_block
-            if n <= 0:
-                return
-            chunk = bytes(self._queue[:n])
-            del self._queue[:n]
-            written = io.write(chunk)
-            if written < n:
-                self._queue[0:0] = chunk[max(0, written):]
+            if not self._paused:
+                io = self._io
+                sink = self._sink
+                if io is not None and sink is not None and self._queue:
+                    free = sink.bytesFree()
+                    if free > 0:
+                        n = min(int(free), len(self._queue))
+                        n -= n % self._out_block
+                        if n > 0:
+                            chunk = bytes(self._queue[:n])
+                            del self._queue[:n]
+                            written = io.write(chunk)
+                            if written < n:
+                                self._queue[0:0] = chunk[max(0, written):]
+            now = time.monotonic()
+            if self.player is not None and now - self._last_tick >= _POS_TICK_S:
+                self._last_tick = now
+                try:
+                    self.positionTick.emit(int(max(0, self.player.position())))
+                except Exception:
+                    pass
         except Exception:
             pass
+        finally:
+            self._update_snapshot()
+
+
+class _PlayerProxy(QObject):
+    """Thread-safe stand-in for QMediaPlayer; every call is queued to the audio thread."""
+
+    positionChanged = Signal(int)
+    durationChanged = Signal(int)
+    playbackStateChanged = Signal(object)
+    mediaStatusChanged = Signal(object)
+    errorOccurred = Signal(object, str)
+
+    _cmdSource = Signal(object)
+    _cmdPlay = Signal()
+    _cmdPause = Signal()
+    _cmdStop = Signal()
+    _cmdPosition = Signal(int)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._state = QMediaPlayer.PlaybackState.StoppedState
+        self._status = QMediaPlayer.MediaStatus.NoMedia
+        self._position = 0
+        self._duration = 0
+        self._source = QUrl()
+        self._error = QMediaPlayer.Error.NoError
+        self._error_str = ""
+
+    # ---- QMediaPlayer-like API -----------------------------------------
+    def setSource(self, url):
+        if not isinstance(url, QUrl):
+            url = QUrl(url)
+        self._source = QUrl(url)
+        self._cmdSource.emit(self._source)
+
+    def source(self):
+        return QUrl(self._source)
+
+    def play(self):
+        self._cmdPlay.emit()
+
+    def pause(self):
+        self._cmdPause.emit()
+
+    def stop(self):
+        self._cmdStop.emit()
+
+    def setPosition(self, ms):
+        self._cmdPosition.emit(int(ms))
+
+    def position(self):
+        return int(self._position)
+
+    def duration(self):
+        return int(self._duration)
+
+    def playbackState(self):
+        return self._state
+
+    def mediaStatus(self):
+        return self._status
+
+    def error(self):
+        return self._error
+
+    def errorString(self):
+        return self._error_str
+
+    # ---- slots fed by the audio thread (queued into the GUI thread) ----
+    @Slot(int)
+    def _on_position(self, ms):
+        self._position = int(ms)
+        self.positionChanged.emit(int(ms))
+
+    @Slot(int)
+    def _on_position_tick(self, ms):
+        self._position = int(ms)
+
+    @Slot(int)
+    def _on_duration(self, ms):
+        self._duration = int(ms)
+        self.durationChanged.emit(int(ms))
+
+    @Slot(object)
+    def _on_state(self, state):
+        self._state = state
+        self.playbackStateChanged.emit(state)
+
+    @Slot(object)
+    def _on_status(self, status):
+        self._status = status
+        self.mediaStatusChanged.emit(status)
+
+    @Slot(object, str)
+    def _on_error(self, err, msg):
+        self._error = err
+        self._error_str = str(msg)
+        self.errorOccurred.emit(err, str(msg))
+
+
+class AudioEngine(QObject):
+    """GUI-thread facade: audio runs on its own thread so UI stalls never glitch playback."""
+
+    _cmdVolume = Signal(float)
+    _cmdMuted = Signal(bool)
+    _cmdEq = Signal(object)
+    _cmdFlush = Signal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._core = _AudioCore()
+        self._thread = QThread(self)
+        self._thread.setObjectName("LumenAudio")
+        self._core.moveToThread(self._thread)
+        self._thread.started.connect(self._core.start)
+
+        self.player = _PlayerProxy(self)
+        self.player._cmdSource.connect(self._core._cmd_source)
+        self.player._cmdPlay.connect(self._core._cmd_play)
+        self.player._cmdPause.connect(self._core._cmd_pause)
+        self.player._cmdStop.connect(self._core._cmd_stop)
+        self.player._cmdPosition.connect(self._core._cmd_position)
+
+        self._cmdVolume.connect(self._core._cmd_volume)
+        self._cmdMuted.connect(self._core._cmd_muted)
+        self._cmdEq.connect(self._core._cmd_eq)
+        self._cmdFlush.connect(self._core._cmd_flush)
+
+        self._core.positionChanged.connect(self.player._on_position)
+        self._core.positionTick.connect(self.player._on_position_tick)
+        self._core.durationChanged.connect(self.player._on_duration)
+        self._core.playbackStateChanged.connect(self.player._on_state)
+        self._core.mediaStatusChanged.connect(self.player._on_status)
+        self._core.errorOccurred.connect(self.player._on_error)
+
+        self._thread.start()
+
+    # ---- controls (non-blocking, delivered to the audio thread) --------
+    def set_volume(self, volume):
+        self._cmdVolume.emit(float(volume))
+
+    def set_muted(self, muted):
+        self._cmdMuted.emit(bool(muted))
+
+    def set_eq(self, gains):
+        self._cmdEq.emit(list(gains or []))
+
+    def flush(self):
+        self._cmdFlush.emit()
+
+    # ---- snapshots (safe to read from the GUI thread) ------------------
+    def __getattr__(self, name):
+        core = self.__dict__.get("_core")
+        if core is not None and hasattr(core, name):
+            return getattr(core, name)
+        raise AttributeError(name)
+
+    @property
+    def buffers_received(self):
+        return int(self._core.buffers_received)
+
+    def buffered_ms(self):
+        """Audio decoded/buffered but not heard yet (keeps lyrics in sync)."""
+        return float(self._core._snapshot_ms)
+
+    def output_active(self):
+        return bool(self._core._active)
+
+    def shutdown(self):
+        th = getattr(self, "_thread", None)
+        core = getattr(self, "_core", None)
+        if th is None:
+            return
+        if th.isRunning():
+            try:
+                QMetaObject.invokeMethod(core, "shutdown_core", Qt.BlockingQueuedConnection)
+            except Exception:
+                pass
+            th.quit()
+            th.wait(2500)

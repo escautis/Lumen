@@ -10,7 +10,7 @@ from PySide6.QtCore import (QEasingCurve, QEvent, QPoint, QPointF, QRect, QRectF
                             QVariantAnimation, Signal)
 from PySide6.QtGui import (QBrush, QColor, QFont, QFontMetricsF, QLinearGradient, QPainter,
                            QPainterPath, QPalette, QPen, QPixmap, QRadialGradient)
-from PySide6.QtWidgets import (QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit, QMenu,
+from PySide6.QtWidgets import (QColorDialog, QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit, QMenu,
                                QScrollArea, QSizePolicy, QVBoxLayout, QWidget)
 
 from . import theme as _theme
@@ -72,7 +72,7 @@ def apply_theme(root):
         if edit.property("search"):
             edit.setStyleSheet(
                 f"QLineEdit{{background:transparent;border:none;color:{rgba(t.text)};"
-                f"selection-background-color:{rgba(t.accent)};selection-color:#ffffff;}}")
+                f"selection-background-color:{rgba(t.accent)};selection-color:{rgba(t.on_accent)};}}")
             pal = edit.palette()
             pal.setColor(QPalette.PlaceholderText, t.text3)
             edit.setPalette(pal)
@@ -316,8 +316,9 @@ class PillButton(QWidget):
             p.setBrush(Qt.NoBrush)
             p.setPen(QPen(QColor(255, 255, 255, 70), 1.0))
             p.drawPath(path)
-            fg = QColor(255, 255, 255)
-            dots = QColor(255, 255, 255, 90)
+            fg = QColor(t.on_accent)
+            dots = QColor(t.on_accent)
+            dots.setAlpha(110)
         else:
             base = QColor(t.chip)
             if self._hover and self._enabled:
@@ -421,14 +422,14 @@ class PlayButton(QWidget):
                 p.setBrush(QColor(0, 0, 0, 30))
                 p.drawEllipse(r)
             p.setBrush(Qt.NoBrush)
-            p.setPen(QPen(QColor(255, 255, 255, 80), 1.1))
+            p.setPen(QPen(QColor(t.on_accent.red(), t.on_accent.green(), t.on_accent.blue(), 80), 1.1))
             p.drawEllipse(r.adjusted(0.5, 0.5, -0.5, -0.5))
         ic_size = self._size * 0.42
         c = r.center()
         dx = 1.5 if not self._playing else 0.0
         paint_icon(p, "pause" if self._playing else "play",
                    QRectF(c.x() - ic_size / 2.0 + dx, c.y() - ic_size / 2.0, ic_size, ic_size),
-                   QColor(255, 255, 255), 2.0)
+                   QColor(t.on_accent), 2.0)
         p.end()
 
 
@@ -1212,8 +1213,66 @@ class PlainLyrics(QWidget):
         self.update()
 
 
+class EmptyLyrics(QWidget):
+    """Permanent lyrics area placeholder shown when a track has no .lrc."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._title = "Nenhuma letra encontrada"
+        self._hint = "Coloque um arquivo .lrc na mesma pasta do áudio."
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+
+    def set_message(self, title, hint):
+        self._title = title or ""
+        self._hint = hint or ""
+        self.update()
+
+    def paintEvent(self, event):
+        t = _theme.current()
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        p.setRenderHint(QPainter.TextAntialiasing, True)
+        W, H = float(self.width()), float(self.height())
+        r = QRectF(0.5, 0.5, W - 1.0, H - 1.0)
+        path = QPainterPath()
+        path.addRoundedRect(r, 24.0, 24.0)
+        p.fillPath(path, QColor(t.field_bg))
+        hf = _theme.font(11.5, _theme.DEMI, 0.8)
+        p.setFont(hf)
+        p.setPen(QColor(t.text3))
+        p.drawText(QPointF(22.0, 30.0), "LETRAS")
+        # centered glyph + texts
+        cy = H * 0.44
+        icon_r = 17.0
+        p.setPen(QPen(QColor(t.border_a.red(), t.border_a.green(), t.border_a.blue(), 110), 1.1))
+        p.setBrush(QColor(t.chip))
+        p.drawEllipse(QPointF(W / 2.0, cy), 26.0, 26.0)
+        paint_icon(p, "note", QRectF(W / 2.0 - icon_r, cy - icon_r, icon_r * 2, icon_r * 2),
+                   QColor(t.text2), 1.9)
+        tf = _theme.font(14.5, _theme.DEMI)
+        fm = QFontMetricsF(tf)
+        title = fm.elidedText(self._title, Qt.ElideRight, max(60.0, W - 44.0))
+        p.setFont(tf)
+        p.setPen(QColor(t.text2))
+        p.drawText(QPointF((W - fm.horizontalAdvance(title)) / 2.0, cy + 52.0), title)
+        hfont = _theme.font(11.5, _theme.REGULAR)
+        hfm = QFontMetricsF(hfont)
+        p.setFont(hfont)
+        p.setPen(QColor(t.text3))
+        rect = hfm.boundingRect(QRectF(22.0, cy + 64.0, max(40.0, W - 44.0), 70.0),
+                                int(Qt.AlignHCenter | Qt.AlignTop | Qt.TextWordWrap), self._hint)
+        p.drawText(QRectF(22.0, cy + 64.0, max(40.0, W - 44.0), 70.0),
+                   int(Qt.AlignHCenter | Qt.AlignTop | Qt.TextWordWrap), self._hint)
+        p.setBrush(Qt.NoBrush)
+        p.setPen(QPen(QColor(t.field_border.red(), t.field_border.green(), t.field_border.blue(),
+                             min(150, t.field_border.alpha())), 1.0))
+        p.drawPath(path)
+        p.end()
+
+
 class LyricsStage(QWidget):
-    """Stage in the now-playing card: cover, synced lyrics, or cover + plain lyrics."""
+    """Stage in the now-playing card: cover, synced lyrics, or cover + lyrics area."""
 
     lineActivated = Signal(float)
 
@@ -1223,17 +1282,29 @@ class LyricsStage(QWidget):
         self.cover = CoverArt(272, 14, self)
         self._synced = SyncedLyrics(self)
         self._plain = PlainLyrics(self)
+        self._empty = EmptyLyrics(self)
         self._synced.hide()
         self._plain.hide()
+        self._empty.hide()
         self._synced.lineActivated.connect(self.lineActivated)
         self._mode = "none"
+        self._has_track = False
         self.setFixedHeight(self.cover.height())
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
 
     def set_track(self, cover_pm, lyrics):
         self.cover.set_cover(cover_pm)
+        self._has_track = cover_pm is not None
         if lyrics is None:
             self._mode = "none"
+            if self._has_track:
+                self._empty.set_message(
+                    "Nenhuma letra encontrada",
+                    "Coloque um arquivo .lrc na mesma pasta do áudio.")
+            else:
+                self._empty.set_message(
+                    "Escolha uma faixa para ver a letra",
+                    "As letras .lrc sincronizadas ou em texto aparecem aqui.")
         elif lyrics.synced and lyrics.lines:
             self._mode = "synced"
             self._synced.set_lyrics(lyrics.lines)
@@ -1242,6 +1313,9 @@ class LyricsStage(QWidget):
             self._plain.set_text(lyrics.plain)
         else:
             self._mode = "none"
+            self._empty.set_message(
+                "Nenhuma letra encontrada",
+                "Coloque um arquivo .lrc na mesma pasta do áudio.")
         self._sync_visibility()
         self._layout_children()
 
@@ -1253,14 +1327,13 @@ class LyricsStage(QWidget):
         self.cover.setVisible(self._mode in ("none", "plain"))
         self._synced.setVisible(self._mode == "synced")
         self._plain.setVisible(self._mode == "plain")
+        self._empty.setVisible(self._mode == "none")
 
     def _layout_children(self):
         W, H = self.width(), self.height()
         if W <= 0 or H <= 0:
             return
-        if self._mode == "none":
-            self.cover.move(max(0, (W - self.cover.width()) // 2), 0)
-        elif self._mode == "synced":
+        if self._mode == "synced":
             lw = max(240, min(W, 560))
             self._synced.setGeometry((W - lw) // 2, 0, lw, H)
             self._synced.refresh_layout()
@@ -1274,7 +1347,8 @@ class LyricsStage(QWidget):
                 x0 = 0
                 lw = max(120, W - cover_w - gap)
             self.cover.move(x0, 0)
-            self._plain.setGeometry(x0 + cover_w + gap, 0, lw, H)
+            side = self._plain if self._mode == "plain" else self._empty
+            side.setGeometry(x0 + cover_w + gap, 0, lw, H)
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -1337,7 +1411,7 @@ class TrackItem(QWidget):
             f"QMenu{{background:{t.menu_bg};color:{rgba(t.text)};border:1px solid {rgba(t.border_b)};"
             f"border-radius:10px;padding:5px;}}"
             f"QMenu::item{{padding:7px 20px 7px 14px;border-radius:7px;}}"
-            f"QMenu::item:selected{{background:{rgba(t.accent)};color:#ffffff;}}")
+            f"QMenu::item:selected{{background:{rgba(t.accent)};color:{rgba(t.on_accent)};}}")
         act_play = menu.addAction("Tocar agora")
         act_remove = menu.addAction("Remover da biblioteca")
         chosen = menu.exec(event.globalPos())
@@ -1361,24 +1435,26 @@ class TrackItem(QWidget):
             p.drawRoundedRect(r, 14, 14)
         h = self.height()
         # leading music-note tile (with animated bars while playing)
-        tile = QRectF(5.0, h / 2.0 - 14.0, 36.0, 28.0)
+        tile = QRectF(4.0, h / 2.0 - 15.0, 38.0, 30.0)
         accent = QColor(t.accent_hi if t.dark else t.accent)
         if self._active:
             fill = QColor(accent)
-            fill.setAlpha(44)
+            fill.setAlpha(52)
             p.setPen(Qt.NoPen)
             p.setBrush(fill)
             p.drawRoundedRect(tile, 10.0, 10.0)
             edge = QColor(accent)
-            edge.setAlpha(120)
+            edge.setAlpha(135)
             p.setBrush(Qt.NoBrush)
             p.setPen(QPen(edge, 1.0))
             p.drawRoundedRect(tile.adjusted(0.5, 0.5, -0.5, -0.5), 9.5, 9.5)
-            paint_icon(p, "note", QRectF(tile.left() + 5.0, tile.center().y() - 7.0, 14.0, 14.0),
-                       accent, 1.9)
+            note_col = QColor(accent)
+            note_col.setAlpha(255)
+            paint_icon(p, "note", QRectF(tile.left() + 5.0, tile.center().y() - 7.5, 15.0, 15.0),
+                       note_col, 2.1)
             bw, gap = 2.2, 1.7
-            bx = tile.left() + 22.0
-            base_y = tile.center().y() + 5.0
+            bx = tile.left() + 21.5
+            base_y = tile.center().y() + 5.5
             for i in range(3):
                 val = 0.5 + 0.5 * math.sin(self._phase + i * 1.6 + i * i * 0.3)
                 bh = 3.5 + 9.0 * val
@@ -1386,12 +1462,19 @@ class TrackItem(QWidget):
                 p.setBrush(accent)
                 p.drawRoundedRect(QRectF(bx + i * (bw + gap), base_y - bh, bw, bh), 1.1, 1.1)
         else:
+            tile_bg = QColor(t.chip_hover if self._hover else t.chip)
+            if t.dark and tile_bg.alpha() < 34:
+                tile_bg.setAlpha(34)
             p.setPen(Qt.NoPen)
-            p.setBrush(QColor(t.chip))
+            p.setBrush(tile_bg)
             p.drawRoundedRect(tile, 10.0, 10.0)
-            icon_col = QColor(t.text2 if self._hover else t.text3)
-            paint_icon(p, "note", QRectF(tile.center().x() - 8.0, tile.center().y() - 8.0, 16.0, 16.0),
-                       icon_col, 1.9)
+            if self._hover:
+                icon_col = QColor(t.accent_hi if t.dark else t.accent)
+            else:
+                icon_col = QColor(t.text2)
+                icon_col.setAlpha(225)
+            paint_icon(p, "note", QRectF(tile.center().x() - 9.0, tile.center().y() - 9.0, 18.0, 18.0),
+                       icon_col, 2.2)
         # text block
         x = 50.0
         dur_w = 46.0
@@ -1560,7 +1643,7 @@ class ChipButton(QWidget):
             p.setBrush(Qt.NoBrush)
             p.setPen(QPen(QColor(255, 255, 255, 74), 1.0))
             p.drawPath(path)
-            fg = QColor(255, 255, 255)
+            fg = QColor(t.on_accent)
         else:
             base = QColor(t.chip_active if self._down else t.chip_hover if self._hover else t.chip)
             p.fillPath(path, base)
@@ -1949,6 +2032,88 @@ class AddTile(QWidget):
         p.end()
 
 
+class ColorSwatch(QWidget):
+    picked = Signal(str)
+    customRequested = Signal()
+
+    def __init__(self, value, label, custom=False, parent=None):
+        super().__init__(parent)
+        self._value = value or ""
+        self._label = label
+        self._custom = custom
+        self._selected = False
+        self._hover = False
+        self.setFixedSize(30, 30)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setToolTip(label)
+        self.setFocusPolicy(Qt.NoFocus)
+        self.setAttribute(Qt.WA_Hover, True)
+
+    def value(self):
+        return self._value
+
+    def set_value(self, value):
+        value = value or ""
+        if value != self._value:
+            self._value = value
+            self.update()
+
+    def set_selected(self, on):
+        on = bool(on)
+        if on != self._selected:
+            self._selected = on
+            self.update()
+
+    def enterEvent(self, event):
+        self._hover = True
+        self.update()
+
+    def leaveEvent(self, event):
+        self._hover = False
+        self.update()
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.LeftButton and self.rect().contains(event.position().toPoint()):
+            if self._custom:
+                self.customRequested.emit()
+            else:
+                self.picked.emit(self._value)
+
+    def paintEvent(self, event):
+        t = _theme.current()
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        c = QPointF(self.width() / 2.0, self.height() / 2.0)
+        r = 9.0 + (1.0 if self._hover else 0.0)
+        p.setPen(Qt.NoPen)
+        if self._custom and not self._value:
+            g = QLinearGradient(c.x() - r, c.y() - r, c.x() + r, c.y() + r)
+            g.setColorAt(0.0, QColor(255, 92, 108))
+            g.setColorAt(0.25, QColor(255, 176, 64))
+            g.setColorAt(0.5, QColor(76, 208, 126))
+            g.setColorAt(0.75, QColor(64, 156, 255))
+            g.setColorAt(1.0, QColor(176, 106, 255))
+            p.setBrush(QBrush(g))
+        else:
+            col = QColor(self._value) if self._value else _theme.native_accent(t.name)
+            if not col.isValid():
+                col = _theme.native_accent(t.name)
+            p.setBrush(col)
+        p.drawEllipse(c, r, r)
+        if self._custom and not self._value:
+            paint_icon(p, "plus", QRectF(c.x() - 6.0, c.y() - 6.0, 12.0, 12.0),
+                       QColor(255, 255, 255, 230), 2.0)
+        if self._hover and not self._selected:
+            p.setBrush(Qt.NoBrush)
+            p.setPen(QPen(QColor(255, 255, 255, 110 if t.dark else 150), 1.4))
+            p.drawEllipse(c, 12.0, 12.0)
+        if self._selected:
+            p.setBrush(Qt.NoBrush)
+            p.setPen(QPen(QColor(t.text.red(), t.text.green(), t.text.blue(), 235), 2.0))
+            p.drawEllipse(c, 12.0, 12.0)
+        p.end()
+
+
 class AppearancePanel(GlassPanel):
     addRequested = Signal()
     removeRequested = Signal(int)
@@ -1957,17 +2122,24 @@ class AppearancePanel(GlassPanel):
     opacityChanged = Signal(float)
     themePicked = Signal(str)
     closeBehaviorPicked = Signal(bool)
+    accentPicked = Signal(str)
+    borderTintChanged = Signal(float)
     closeRequested = Signal()
 
     def __init__(self, backdrop, parent=None):
         super().__init__(backdrop, radius=24, popover=True, shadow=True, parent=parent)
         self._photos = []
         self._tiles = []
+        self._swatches = []
+        self._custom_swatch = None
+        self._accent = ""
+        self._tint = _theme.DEFAULT_TINT
         self._syncing = False
+        self._tint_syncing = False
         self.setFixedWidth(352)
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(20, 16, 20, 18)
-        lay.setSpacing(10)
+        lay.setContentsMargins(20, 14, 20, 16)
+        lay.setSpacing(8)
 
         head = QHBoxLayout()
         head.setSpacing(6)
@@ -2052,11 +2224,46 @@ class AppearancePanel(GlassPanel):
         crow.addWidget(self._close_seg)
         lay.addLayout(crow)
 
+        lay.addWidget(HLine())
+        lay.addSpacing(1)
+        col_row = QHBoxLayout()
+        col_row.setSpacing(8)
+        col_row.addWidget(make_label("Cor de destaque", 12.5, _theme.MEDIUM, "text2"))
+        col_row.addStretch(1)
+        lay.addLayout(col_row)
+        sw_row = QHBoxLayout()
+        sw_row.setSpacing(6)
+        sw_row.setContentsMargins(2, 0, 0, 0)
+        for label, hex_value in _theme.ACCENT_PRESETS:
+            sw = ColorSwatch(hex_value, label)
+            sw.picked.connect(self._on_swatch)
+            sw_row.addWidget(sw)
+            self._swatches.append(sw)
+        sw_row.addStretch(1)
+        self._custom_swatch = ColorSwatch("", "Escolher outra cor", custom=True)
+        self._custom_swatch.customRequested.connect(self._pick_custom)
+        sw_row.addWidget(self._custom_swatch)
+        lay.addLayout(sw_row)
+
+        trow2 = QHBoxLayout()
+        trow2.setSpacing(8)
+        trow2.addWidget(make_label("Bordas de vidro", 12.5, _theme.MEDIUM, "text2"))
+        trow2.addStretch(1)
+        self._tint_val = make_label("20%", 12.5, _theme.DEMI, "text")
+        trow2.addWidget(self._tint_val)
+        lay.addLayout(trow2)
+        self._tint_slider = GlassSlider(use_accent=True, height=24, track_h=5, knob_r=7.0,
+                                        expand_knob=True)
+        self._tint_slider.valueChanged.connect(self._on_tint_slider)
+        lay.addWidget(self._tint_slider)
+
         self._hint = make_label("As fotos alternam sozinhas a cada 45 s.", 11, _theme.REGULAR, "text3")
         lay.addSpacing(2)
         lay.addWidget(self._hint)
         self.set_close_to_tray(True)
         self.set_opacity(0.88)
+        self.set_accent("")
+        self.set_border_tint(_theme.DEFAULT_TINT)
         self._refresh_controls()
 
     # -- state setters ---------------------------------------------------
@@ -2113,6 +2320,56 @@ class AppearancePanel(GlassPanel):
         self._close_seg.setEnabled(bool(available))
         if not available:
             self._close_seg.set_index(1)
+
+    # -- accent colors / glass border tint -------------------------------
+    def set_accent(self, value):
+        self._accent = _theme.normalize_accent(value)
+        self._update_swatches()
+
+    def _preset_values(self):
+        return {_theme.normalize_accent(v): v for _lbl, v in _theme.ACCENT_PRESETS}
+
+    def _update_swatches(self):
+        presets = self._preset_values()
+        for sw in self._swatches:
+            sw.set_selected(_theme.normalize_accent(sw.value()) == self._accent)
+        if self._custom_swatch is not None:
+            is_custom = bool(self._accent) and self._accent not in presets
+            self._custom_swatch.set_value(self._accent if is_custom else "")
+            self._custom_swatch.set_selected(is_custom)
+
+    def _on_swatch(self, value):
+        val = _theme.normalize_accent(value)
+        self.set_accent(val)
+        self.accentPicked.emit(val)
+
+    def _pick_custom(self):
+        t = _theme.current()
+        start = self._accent or _theme.native_accent(t.name).name()
+        col = QColorDialog.getColor(QColor(start), self, "Cor de destaque")
+        if col.isValid():
+            val = _theme.normalize_accent(col.name())
+            self.set_accent(val)
+            self.accentPicked.emit(val)
+
+    def set_border_tint(self, value):
+        try:
+            v = float(value)
+        except Exception:
+            v = _theme.DEFAULT_TINT
+        v = max(0.0, min(_theme.MAX_TINT, v))
+        self._tint = v
+        self._tint_syncing = True
+        self._tint_slider.set_value(v / _theme.MAX_TINT)
+        self._tint_val.setText(f"{int(round(v * 100))}%")
+        self._tint_syncing = False
+
+    def _on_tint_slider(self, value):
+        v = max(0.0, min(_theme.MAX_TINT, float(value) * _theme.MAX_TINT))
+        self._tint_val.setText(f"{int(round(v * 100))}%")
+        if not self._tint_syncing:
+            self._tint = v
+            self.borderTintChanged.emit(v)
 
     def _refresh_controls(self):
         has = bool(self._photos)
