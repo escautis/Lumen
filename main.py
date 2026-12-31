@@ -1067,7 +1067,7 @@ class MainWindow(QWidget):
         if new_w != self.sidebar.width():
             self.sidebar_width = new_w
             self.sidebar.setFixedWidth(new_w)
-            self.backdrop.update()
+            self.update()
 
     def _styled_menu(self):
         t = theme.current()
@@ -1078,7 +1078,7 @@ class MainWindow(QWidget):
             f"border-radius:12px;padding:6px;}}"
             f"QMenu::item{{padding:7px 22px 7px 14px;border-radius:8px;}}"
             f"QMenu::item:selected{{background:{rgba(t.accent)};color:{rgba(t.on_accent)};}}"
-            f"QMenu::separator{{height:1px;background:{rgba(t.border)};margin:5px 8px;}}")
+            f"QMenu::separator{{height:1px;background:{rgba(t.border_b)};margin:5px 8px;}}")
         return menu
 
     def _sort_tracks(self, refresh_ui=True):
@@ -1159,7 +1159,7 @@ class MainWindow(QWidget):
         if w != self.sidebar_width or w != self.sidebar.width():
             self.sidebar_width = w
             self.sidebar.setFixedWidth(w)
-            self.backdrop.update()
+            self.update()
             self._save()
 
     def _show_scale_menu(self):

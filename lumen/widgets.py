@@ -1436,13 +1436,23 @@ class TrackItem(QWidget):
     def _ensure_thumb(self):
         if not self._thumb_loaded:
             self._thumb_loaded = True
-            self._thumb = thumb_for(self.track.path, 128)
+            try:
+                self._thumb = thumb_for(self.track.path, 128)
+            except Exception:
+                self._thumb = None
         return self._thumb
 
     def paintEvent(self, event):
         t = _theme.current()
         s = self._scale
         p = QPainter(self)
+        try:
+            self._paint_row(p, t, s)
+        finally:
+            if p.isActive():
+                p.end()
+
+    def _paint_row(self, p, t, s):
         p.setRenderHint(QPainter.Antialiasing, True)
         p.setRenderHint(QPainter.SmoothPixmapTransform, True)
         r = QRectF(self.rect()).adjusted(0.0, 1.0, 0.0, -1.0)
@@ -1517,7 +1527,6 @@ class TrackItem(QWidget):
             p.setPen(QColor(t.text3))
             p.drawText(QPointF(self.width() - 12.0 - dfm.horizontalAdvance(ds),
                                h / 2.0 + (dfm.ascent() - dfm.descent()) / 2.0), ds)
-        p.end()
 
 
 class PlaylistView(QWidget):
