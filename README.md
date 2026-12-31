@@ -47,3 +47,7 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1 -Python "<caminho-do-python
 ```
 
 O ícone é gerado por `tools/make_icon.py`.
+
+## Licença
+
+MIT. Veja `LICENSE`.
