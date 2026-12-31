@@ -1,4 +1,4 @@
-"""Lumen - offline music player with liquid-glass UI."""
+"""Lumen - offline music player with translucent blurred UI."""
 
 import ctypes
 import os
@@ -19,10 +19,10 @@ from lumen.audio import (AudioEngine, EQ_PRESET_GAINS, EQ_PRESET_KEYS, EQ_PRESET
                          FILTER_DELAY_MS, clamp_gains)
 from lumen.backdrop import Backdrop
 from lumen.icons import paint_icon
-from lumen.library import AUDIO_EXTS, IMAGE_EXTS, Store, cover_for, lyrics_for, read_track
+from lumen.library import AUDIO_EXTS, IMAGE_EXTS, SORT_MODES, Store, cover_for, lyrics_for, read_track
 from lumen.widgets import (AppearancePanel, ElidedLabel, EQPanel, GlassPanel, GlassSlider, IconButton,
                            LyricsStage, MiniCover, PillButton, PlayButton, PlaylistView, SearchBox,
-                           apply_theme, draw_soft_shadow, make_label, rgba)
+                           SidebarResizeHandle, apply_theme, draw_soft_shadow, make_label, rgba)
 
 
 def resource_path(rel):
@@ -184,6 +184,12 @@ class MainWindow(QWidget):
             except Exception:
                 pass
         self._paths_seen = {norm_key(t.path) for t in self.tracks}
+        self._add_order = {norm_key(t.path): i for i, t in enumerate(self.tracks)}
+        self.sort_mode = state.get("sort_mode", "added")
+        if self.sort_mode not in SORT_MODES:
+            self.sort_mode = "added"
+        self.list_scale = float(state.get("list_scale", 1.15))
+        self.sidebar_width = int(state.get("sidebar_width", 390))
 
         self.current = -1
         self.volume = float(state["volume"])
@@ -257,6 +263,8 @@ class MainWindow(QWidget):
         self._apply_theme(save=False)
         self._init_tray()
         self._sync_window_chrome()
+        if self.sort_mode != "added":
+            self._sort_tracks(refresh_ui=False)
         self._refresh_library_ui()
         self._apply_state_to_controls()
         self._restore_last_track()
@@ -276,11 +284,16 @@ class MainWindow(QWidget):
 
         self.content_layout = QHBoxLayout()
         self.content_layout.setContentsMargins(0, 0, 0, 0)
-        self.content_layout.setSpacing(14)
+        self.content_layout.setSpacing(4)
         self.root_layout.addLayout(self.content_layout, 1)
 
         self._build_sidebar()
         self.content_layout.addWidget(self.sidebar)
+
+        self.sidebar_handle = SidebarResizeHandle(self)
+        self.sidebar_handle.dragged.connect(self._on_sidebar_drag)
+        self.sidebar_handle.dragFinished.connect(self._save)
+        self.content_layout.addWidget(self.sidebar_handle)
 
         right = QVBoxLayout()
         right.setContentsMargins(0, 0, 0, 0)
@@ -309,7 +322,7 @@ class MainWindow(QWidget):
 
     def _build_sidebar(self):
         self.sidebar = GlassPanel(self.backdrop, radius=28)
-        self.sidebar.setFixedWidth(318)
+        self.sidebar.setFixedWidth(self._clamped_sidebar_width(self.sidebar_width))
         sb = QVBoxLayout(self.sidebar)
         sb.setContentsMargins(16, 18, 12, 16)
         sb.setSpacing(10)
@@ -322,9 +335,19 @@ class MainWindow(QWidget):
         head.addWidget(self.count_label, 0, Qt.AlignBottom)
         sb.addLayout(head)
 
+        search_row = QHBoxLayout()
+        search_row.setContentsMargins(0, 0, 2, 0)
+        search_row.setSpacing(6)
         self.search = SearchBox("Buscar músicas ou artistas")
         self.search.textChanged.connect(self._on_search)
-        sb.addWidget(self.search)
+        self.sort_btn = IconButton("sort", 36, 16, "Ordenar músicas", bg=True)
+        self.sort_btn.clicked.connect(self._show_sort_menu)
+        self.scale_btn = IconButton("scale", 36, 16, "Tamanho e escala da lista", bg=True)
+        self.scale_btn.clicked.connect(self._show_scale_menu)
+        search_row.addWidget(self.search, 1)
+        search_row.addWidget(self.sort_btn)
+        search_row.addWidget(self.scale_btn)
+        sb.addLayout(search_row)
 
         self.stack_host = QWidget()
         self.stack_host.setAttribute(Qt.WA_TranslucentBackground, True)
@@ -339,7 +362,7 @@ class MainWindow(QWidget):
         self.scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
         self.scroll.setAttribute(Qt.WA_TranslucentBackground, True)
         self.scroll.viewport().setAutoFillBackground(False)
-        self.playlist = PlaylistView()
+        self.playlist = PlaylistView(scale=self.list_scale)
         self.playlist.playRequested.connect(self._on_item_play)
         self.playlist.removeRequested.connect(self.remove_track)
         self.scroll.setWidget(self.playlist)
@@ -973,7 +996,13 @@ class MainWindow(QWidget):
     def _on_scan_done(self, new_tracks):
         self._worker = None
         if new_tracks:
+            for tr in new_tracks:
+                nk = norm_key(tr.path)
+                if nk not in self._add_order:
+                    self._add_order[nk] = len(self._add_order)
             self.tracks.extend(new_tracks)
+            if self.sort_mode != "added":
+                self._sort_tracks(refresh_ui=False)
             self.playlist.set_tracks(self.tracks)
             self.playlist.set_filter(self.search.text())
             self.playlist.set_active(self.current, True)
@@ -1028,6 +1057,148 @@ class MainWindow(QWidget):
         self.playlist.set_filter(text)
         self._update_empty_state()
         self._ensure_visible(self.current)
+
+    def _clamped_sidebar_width(self, w):
+        max_w = max(360, min(680, self.width() - 460))
+        return max(300, min(max_w, int(w)))
+
+    def _on_sidebar_drag(self, dx):
+        new_w = self._clamped_sidebar_width(self.sidebar.width() + dx)
+        if new_w != self.sidebar.width():
+            self.sidebar_width = new_w
+            self.sidebar.setFixedWidth(new_w)
+            self.backdrop.update()
+
+    def _styled_menu(self):
+        t = theme.current()
+        menu = QMenu(self)
+        menu.setFont(theme.font(12.5, theme.MEDIUM))
+        menu.setStyleSheet(
+            f"QMenu{{background:{t.menu_bg};color:{rgba(t.text)};border:1px solid {rgba(t.border_b)};"
+            f"border-radius:12px;padding:6px;}}"
+            f"QMenu::item{{padding:7px 22px 7px 14px;border-radius:8px;}}"
+            f"QMenu::item:selected{{background:{rgba(t.accent)};color:{rgba(t.on_accent)};}}"
+            f"QMenu::separator{{height:1px;background:{rgba(t.border)};margin:5px 8px;}}")
+        return menu
+
+    def _sort_tracks(self, refresh_ui=True):
+        if not self.tracks:
+            return
+        cur_key = norm_key(self.tracks[self.current].path) if 0 <= self.current < len(self.tracks) else None
+        hist_keys = [norm_key(self.tracks[i].path) for i in self.history if 0 <= i < len(self.tracks)]
+        q_keys = [norm_key(self.tracks[i].path) for i in self.shuffle_queue if 0 <= i < len(self.tracks)]
+
+        mode = self.sort_mode
+        reverse = mode.endswith("_desc")
+        if mode == "added":
+            self.tracks.sort(key=lambda tr: self._add_order.get(norm_key(tr.path), 10**9))
+        elif mode.startswith("title_"):
+            self.tracks.sort(key=lambda tr: (tr.title.casefold(), tr.display_artist.casefold()), reverse=reverse)
+        elif mode.startswith("artist_"):
+            self.tracks.sort(key=lambda tr: (tr.display_artist.casefold(), tr.album.casefold(), tr.title.casefold()),
+                             reverse=reverse)
+        elif mode.startswith("album_"):
+            self.tracks.sort(key=lambda tr: ((tr.album or "\uffff").casefold(), tr.title.casefold()), reverse=reverse)
+        elif mode.startswith("duration_"):
+            self.tracks.sort(key=lambda tr: (float(tr.duration or 0.0), tr.title.casefold()), reverse=reverse)
+
+        idx_map = {norm_key(tr.path): i for i, tr in enumerate(self.tracks)}
+        self.current = idx_map.get(cur_key, -1) if cur_key else -1
+        self.history = [idx_map[k] for k in hist_keys if k in idx_map]
+        self.shuffle_queue = [idx_map[k] for k in q_keys if k in idx_map]
+        if refresh_ui:
+            self._refresh_library_ui()
+            if self.current >= 0:
+                self._ensure_visible(self.current)
+
+    def set_sort_mode(self, mode):
+        if mode not in SORT_MODES or mode == self.sort_mode:
+            return
+        self.sort_mode = mode
+        self._sort_tracks(refresh_ui=True)
+        self._save()
+
+    def _show_sort_menu(self):
+        menu = self._styled_menu()
+        options = [
+            ("added", "Ordem adicionada"),
+            None,
+            ("title_asc", "Título (A–Z)"),
+            ("title_desc", "Título (Z–A)"),
+            ("artist_asc", "Artista (A–Z)"),
+            ("artist_desc", "Artista (Z–A)"),
+            ("album_asc", "Álbum (A–Z)"),
+            ("album_desc", "Álbum (Z–A)"),
+            None,
+            ("duration_asc", "Duração (menor → maior)"),
+            ("duration_desc", "Duração (maior → menor)"),
+        ]
+        actions = {}
+        for item in options:
+            if item is None:
+                menu.addSeparator()
+                continue
+            key, label = item
+            prefix = "✓  " if self.sort_mode == key else "    "
+            act = menu.addAction(prefix + label)
+            actions[act] = key
+        chosen = menu.exec(self.sort_btn.mapToGlobal(QPoint(0, self.sort_btn.height() + 6)))
+        if chosen in actions:
+            self.set_sort_mode(actions[chosen])
+
+    def set_list_scale(self, scale):
+        s = max(0.85, min(1.60, round(float(scale), 2)))
+        if abs(s - self.list_scale) < 1e-3:
+            return
+        self.list_scale = s
+        self.playlist.set_scale(s)
+        self._save()
+
+    def set_sidebar_width(self, width):
+        w = self._clamped_sidebar_width(width)
+        if w != self.sidebar_width or w != self.sidebar.width():
+            self.sidebar_width = w
+            self.sidebar.setFixedWidth(w)
+            self.backdrop.update()
+            self._save()
+
+    def _show_scale_menu(self):
+        menu = self._styled_menu()
+        scale_presets = [
+            (0.85, "Compacto (85%)"),
+            (1.00, "Padrão (100%)"),
+            (1.15, "Confortável (115%)"),
+            (1.30, "Grande (130%)"),
+            (1.50, "Extra grande (150%)"),
+        ]
+        scale_acts = {}
+        for val, label in scale_presets:
+            prefix = "✓  " if abs(self.list_scale - val) < 0.04 else "    "
+            act = menu.addAction(f"Escala: {prefix}{label}")
+            scale_acts[act] = val
+        act_plus = menu.addAction("    Aumentar escala (+10%)")
+        act_minus = menu.addAction("    Diminuir escala (-10%)")
+        menu.addSeparator()
+        width_presets = [
+            (340, "Coluna estreita (340 px)"),
+            (390, "Coluna padrão (390 px)"),
+            (460, "Coluna larga (460 px)"),
+            (540, "Coluna extra larga (540 px)"),
+        ]
+        width_acts = {}
+        for wval, label in width_presets:
+            prefix = "✓  " if abs(self.sidebar_width - wval) <= 15 else "    "
+            act = menu.addAction(prefix + label)
+            width_acts[act] = wval
+        chosen = menu.exec(self.scale_btn.mapToGlobal(QPoint(0, self.scale_btn.height() + 6)))
+        if chosen in scale_acts:
+            self.set_list_scale(scale_acts[chosen])
+        elif chosen is act_plus:
+            self.set_list_scale(self.list_scale + 0.10)
+        elif chosen is act_minus:
+            self.set_list_scale(self.list_scale - 0.10)
+        elif chosen in width_acts:
+            self.set_sidebar_width(width_acts[chosen])
 
     # -------------------------------------------------------- photo / theme
     def pick_photos(self):
@@ -1660,6 +1831,9 @@ class MainWindow(QWidget):
         self.state["tray_hint_shown"] = bool(self.tray_hint_shown)
         self.state["accent_color"] = self.accent_color
         self.state["border_tint"] = float(self.border_tint)
+        self.state["sort_mode"] = self.sort_mode
+        self.state["list_scale"] = float(self.list_scale)
+        self.state["sidebar_width"] = int(self.sidebar_width)
         self.state["fx"] = 3
         self.state["volume_v2"] = True
         if 0 <= self.current < len(self.tracks):

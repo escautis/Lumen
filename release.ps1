@@ -152,7 +152,7 @@ if ($NotesFile) {
     $notesText = $Notes
 } else {
     $notesText = @"
-Player de musica offline para Windows com interface em vidro liquido estilo iOS.
+Player de musica offline para Windows com interface translucida e desfoque de fundo.
 
 ## Download
 - ``Lumen.exe`` ($sizeMb MB): arquivo unico, portatil, sem instalacao e sem internet.

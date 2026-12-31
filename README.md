@@ -1,6 +1,6 @@
 # Lumen
 
-Player de música offline para Windows com interface em vidro líquido inspirada no iOS.
+Player de música offline para Windows com interface translúcida e desfoque de fundo.
 
 - Download do executável: https://github.com/escautis/Lumen/releases/latest (arquivo único, portátil, não precisa instalar)
 - Código-fonte: `main.py` + pacote `lumen/`
@@ -12,8 +12,8 @@ Player de música offline para Windows com interface em vidro líquido inspirada
 - biblioteca com busca por título, artista, álbum ou arquivo
 - adicionar faixas e pastas (recursivo) ou arrastar e soltar na janela
 - capa embutida na faixa ou imagem `cover`/`folder`/`front`/`album` na pasta
-- tema escuro e tema claro em vidro líquido mais transparente, com desfoque real do fundo
-- cor de destaque personalizável: rosa, laranja, amarelo, verde, azul, roxo, ciano ou qualquer cor escolhida no seletor; botões e superfícies coloridas usam a cor escolhida e o vidro ganha bordas tingidas com intensidade ajustável (20% por padrão, até 60%)
+- tema escuro e tema claro translúcidos com desfoque real do fundo
+- cor de destaque personalizável: rosa, laranja, amarelo, verde, azul, roxo, ciano ou qualquer cor escolhida no seletor; botões e superfícies coloridas usam a cor escolhida e os painéis ganham bordas tingidas com intensidade ajustável (20% por padrão, até 60%)
 - fotos de fundo personalizadas com controle de opacidade de 0 a 100%
 - várias fotos de fundo com troca automática a cada 45 s e transição suave
 - arrastar imagens para a janela também adiciona fotos de fundo
@@ -21,14 +21,16 @@ Player de música offline para Windows com interface em vidro líquido inspirada
 - repetir desligado / todas / uma faixa
 - barra de progresso com busca, volume em percentual (0 a 100%) com curva suave, mudo, capa, artista e álbum
 - equalizador de 5 bandas com predefinições: Flat, Rock, Pop, Jazz, Clássico, Eletrônica, Grave, Vocal e Personalizado (botão ou tecla E)
-- ícone de nota musical ao lado do título em todas as faixas da biblioteca, sem caixa ao redor, com animação de equalizador na faixa atual
+- miniatura da capa de cada faixa ao lado do título na biblioteca (com indicador animado na faixa atual)
+- ordenação da biblioteca (ordem adicionada, título A–Z/Z–A, artista, álbum e duração)
+- coluna da biblioteca mais ampla com escala da lista e largura da coluna personalizáveis (via menu ou arrastando a borda)
 - painel de letras permanente ao lado da capa: quando não há `.lrc`, mostra um aviso com instrução em vez de sumir
 - letras em arquivo `.lrc` na pasta do áudio: sincronizadas (linha atual destacada, rolagem automática e clique na linha para pular) ou simples ao lado da capa; UTF-8 e Latin-1; o pareamento reconhece nomes diferentes do áudio (remove sufixos como `_private`, `(MP3_160K)`, `(Official Music Video)`, `No.12` e letras unicode estilizadas)
 - áudio em thread dedicada: interações na janela e o fechamento para a bandeja não cortam nem engasgam a reprodução
 - bandeja do sistema: o X esconde para a bandeja por padrão e a música continua tocando sem falhas; menu com mostrar, tocar/pausar, anterior, próxima e sair; opção "Ao fechar" (Bandeja ou Sair) em Personalizar
 - ao restaurar da bandeja ou depois de minimizar e reabrir, a interface é redesenhada por completo e continua respondendo normalmente
 - fotos de fundo com opacidade padrão de 88%
-- retoma a última faixa, tema, cor de destaque, bordas do vidro, fotos, opacidade, volume, equalizador e preferências ao reabrir
+- retoma a última faixa, tema, cor de destaque, bordas dos painéis, fotos, opacidade, volume, equalizador e preferências ao reabrir
 - janela sem moldura, arrastável, redimensionável, minimizar, maximizar e fechar
 
 ## Letras (.lrc)

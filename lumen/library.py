@@ -118,6 +118,19 @@ def read_track(path):
 
 
 _cover_cache = OrderedDict()
+_thumb_cache = OrderedDict()
+
+SORT_MODES = (
+    "added",
+    "title_asc",
+    "title_desc",
+    "artist_asc",
+    "artist_desc",
+    "album_asc",
+    "album_desc",
+    "duration_asc",
+    "duration_desc",
+)
 
 
 def _embedded_cover_data(path):
@@ -200,6 +213,23 @@ def cover_for(path):
     while len(_cover_cache) > 80:
         _cover_cache.popitem(last=False)
     return pm
+
+
+def thumb_for(path, size=112):
+    """Return a cached square-bounded thumbnail QPixmap (or None) for list rows."""
+    key = (os.path.normcase(os.path.abspath(path)), int(size))
+    if key in _thumb_cache:
+        hit = _thumb_cache[key]
+        _thumb_cache.move_to_end(key)
+        return hit
+    pm = cover_for(path)
+    thumb = None
+    if pm is not None and not pm.isNull():
+        thumb = pm.scaled(size, size, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation)
+    _thumb_cache[key] = thumb
+    while len(_thumb_cache) > 500:
+        _thumb_cache.popitem(last=False)
+    return thumb
 
 
 # --------------------------------------------------------------------------
@@ -524,6 +554,9 @@ class Store:
             "tray_hint_shown": False,
             "accent_color": "",
             "border_tint": 0.20,
+            "sort_mode": "added",
+            "list_scale": 1.15,
+            "sidebar_width": 390,
         }
 
     def load(self):
@@ -590,6 +623,16 @@ class Store:
         except Exception:
             tint = DEFAULT_TINT
         data["border_tint"] = max(0.0, min(MAX_TINT, tint))
+        if data.get("sort_mode") not in SORT_MODES:
+            data["sort_mode"] = "added"
+        try:
+            data["list_scale"] = max(0.85, min(1.60, float(data.get("list_scale", 1.15))))
+        except Exception:
+            data["list_scale"] = 1.15
+        try:
+            data["sidebar_width"] = max(300, min(680, int(data.get("sidebar_width", 390))))
+        except Exception:
+            data["sidebar_width"] = 390
 
         # one-time migrations from 1.0.x state files
         if raw:

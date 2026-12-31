@@ -1,4 +1,4 @@
-"""Color palette and typography for Lumen. Dark and light liquid-glass themes."""
+"""Color palette and typography for Lumen. Dark and light translucent themes."""
 
 from dataclasses import dataclass, field, replace
 from PySide6.QtGui import QColor, QFont, QFontDatabase

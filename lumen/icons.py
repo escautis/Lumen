@@ -176,4 +176,13 @@ def paint_icon(p, name, rect, color, weight=1.8):
             p.setPen(pen)
             p.setBrush(Qt.NoBrush)
             p.drawEllipse(QPointF(x, ky), 2.2, 2.2)
+    elif name == "sort":
+        lines(((4.2, 6.8), (19.8, 6.8)),
+              ((4.2, 12.0), (15.4, 12.0)),
+              ((4.2, 17.2), (10.8, 17.2)))
+    elif name == "scale":
+        path([("M", 14.5, 4.5), ("L", 19.5, 4.5), ("L", 19.5, 9.5)])
+        lines(((13.6, 10.4), (19.5, 4.5)))
+        path([("M", 9.5, 19.5), ("L", 4.5, 19.5), ("L", 4.5, 14.5)])
+        lines(((10.4, 13.6), (4.5, 19.5)))
     p.restore()

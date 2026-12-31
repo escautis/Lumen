@@ -1,4 +1,4 @@
-"""Hand-painted liquid-glass widgets and small building blocks."""
+"""Hand-painted translucent widgets and small building blocks."""
 
 import bisect
 import html
@@ -18,6 +18,7 @@ from .audio import (EQ_BAND_LABELS, EQ_MAX_DB, EQ_MIN_DB, EQ_PRESET_GAINS, EQ_PR
                     clamp_gains)
 from .backdrop import load_photo
 from .icons import paint_icon
+from .library import thumb_for
 
 
 # --------------------------------------------------------------------------
@@ -1363,22 +1364,34 @@ class TrackItem(QWidget):
     playRequested = Signal(int)
     removeRequested = Signal(int)
 
-    def __init__(self, index, track, number, parent=None):
+    def __init__(self, index, track, number, scale=1.15, parent=None):
         super().__init__(parent)
         self.index = index
         self.track = track
         self.number = number
+        self._scale = max(0.85, min(1.60, float(scale)))
         self._active = False
         self._hover = False
         self._phase = 0.0
-        self.setFixedHeight(56)
+        self._thumb = None
+        self._thumb_loaded = False
+        self.setFixedHeight(max(46, int(round(56 * self._scale))))
         self.setCursor(Qt.PointingHandCursor)
         self.setAttribute(Qt.WA_Hover, True)
         self.setFocusPolicy(Qt.NoFocus)
         tip = track.title
         if track.artist:
             tip += "\n" + track.artist
+        if track.album:
+            tip += "\n" + track.album
         self.setToolTip(tip)
+
+    def set_scale(self, scale):
+        s = max(0.85, min(1.60, float(scale)))
+        if abs(s - self._scale) > 1e-3:
+            self._scale = s
+            self.setFixedHeight(max(46, int(round(56 * self._scale))))
+            self.update()
 
     def set_active(self, on):
         on = bool(on)
@@ -1420,10 +1433,18 @@ class TrackItem(QWidget):
         elif chosen is act_remove:
             self.removeRequested.emit(self.index)
 
+    def _ensure_thumb(self):
+        if not self._thumb_loaded:
+            self._thumb_loaded = True
+            self._thumb = thumb_for(self.track.path, 128)
+        return self._thumb
+
     def paintEvent(self, event):
         t = _theme.current()
+        s = self._scale
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing, True)
+        p.setRenderHint(QPainter.SmoothPixmapTransform, True)
         r = QRectF(self.rect()).adjusted(0.0, 1.0, 0.0, -1.0)
         if self._active:
             p.setPen(Qt.NoPen)
@@ -1434,51 +1455,63 @@ class TrackItem(QWidget):
             p.setBrush(QColor(t.track_hover))
             p.drawRoundedRect(r, 14, 14)
         h = self.height()
-        # inline music note beside the title (with animated bars while playing)
-        accent = QColor(t.accent_hi if t.dark else t.accent)
-        top = h / 2.0 - 16.0
-        tf = _theme.font(13, _theme.DEMI if self._active else _theme.MEDIUM)
-        tfm = QFontMetricsF(tf)
-        icon_cy = top + tfm.height() / 2.0
-        note_side = 16.0
-        note_x = 10.0 if self._active else 14.0
-        note_rect = QRectF(note_x, icon_cy - note_side / 2.0, note_side, note_side)
-        if self._active or self._hover:
-            icon_col = QColor(accent)
+        # track cover thumbnail on the left
+        cov_side = max(30.0, round(38.0 * s))
+        cov_x = 10.0
+        cov_y = (h - cov_side) / 2.0
+        cov_rect = QRectF(cov_x, cov_y, cov_side, cov_side)
+        radius = max(7.0, min(12.0, cov_side * 0.24))
+        pm = self._ensure_thumb()
+        if pm is not None and not pm.isNull():
+            _paint_cover_pixmap(p, pm, cov_rect, radius)
         else:
-            icon_col = QColor(t.text2)
-            icon_col.setAlpha(232)
-        paint_icon(p, "note", note_rect, icon_col, 2.2)
+            _paint_cover_placeholder(p, cov_rect, radius, t, big=False)
+        cov_path = QPainterPath()
+        cov_path.addRoundedRect(cov_rect, radius, radius)
+        p.setBrush(Qt.NoBrush)
+        p.setPen(QPen(QColor(255, 255, 255, 56 if t.dark else 140), 1.0))
+        p.drawPath(cov_path)
+
+        accent = QColor(t.accent_hi if t.dark else t.accent)
         if self._active:
-            bw, gap = 2.2, 1.5
-            bx = note_rect.right() + 2.8
-            base_y = icon_cy + 6.0
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor(0, 0, 0, 128))
+            p.drawRoundedRect(cov_rect, radius, radius)
+            bw = max(2.2, 2.5 * s)
+            gap = max(1.6, 1.8 * s)
+            total_w = 3 * bw + 2 * gap
+            bx = cov_rect.center().x() - total_w / 2.0
+            base_y = cov_rect.center().y() + 6.0 * s
             for i in range(3):
                 val = 0.5 + 0.5 * math.sin(self._phase + i * 1.6 + i * i * 0.3)
-                bh = 3.5 + 9.0 * val
-                p.setPen(Qt.NoPen)
+                bh = (3.5 + 9.0 * val) * s
                 p.setBrush(accent)
-                p.drawRoundedRect(QRectF(bx + i * (bw + gap), base_y - bh, bw, bh), 1.1, 1.1)
+                p.drawRoundedRect(QRectF(bx + i * (bw + gap), base_y - bh, bw, bh), bw / 2.0, bw / 2.0)
+
         # text block
-        x = 44.0
-        dur_w = 46.0
+        x = cov_rect.right() + max(10.0, 11.0 * s)
+        dur_w = max(42.0, 46.0 * s)
         avail = max(10.0, self.width() - x - dur_w - 12.0)
-        af = _theme.font(11.5, _theme.REGULAR)
-        p.setFont(tf)
-        p.setPen(QColor(t.text))
+        tf = _theme.font(13.0 * s, _theme.DEMI if self._active else _theme.MEDIUM)
+        af = _theme.font(11.3 * s, _theme.REGULAR)
         tfm = QFontMetricsF(tf)
+        afm = QFontMetricsF(af)
+        line_gap = max(2.0, 3.0 * s)
+        block_h = tfm.height() + line_gap + afm.height()
+        top = (h - block_h) / 2.0
+        p.setFont(tf)
+        p.setPen(QColor(accent if self._active else t.text))
         title = tfm.elidedText(self.track.title, Qt.ElideRight, avail)
         p.drawText(QPointF(x, top + tfm.ascent()), title)
-        afm = QFontMetricsF(af)
         p.setFont(af)
         p.setPen(QColor(t.text3))
         artist = afm.elidedText(self.track.display_artist, Qt.ElideRight, avail)
-        p.drawText(QPointF(x, top + 19.0 + afm.ascent()), artist)
+        p.drawText(QPointF(x, top + tfm.height() + line_gap + afm.ascent()), artist)
         # duration
         if self.track.duration > 0:
             d = int(round(self.track.duration))
             ds = f"{d // 60}:{d % 60:02d}"
-            df = _theme.font(11, _theme.MEDIUM)
+            df = _theme.font(11.0 * s, _theme.MEDIUM)
             dfm = QFontMetricsF(df)
             p.setFont(df)
             p.setPen(QColor(t.text3))
@@ -1491,7 +1524,7 @@ class PlaylistView(QWidget):
     playRequested = Signal(int)
     removeRequested = Signal(int)
 
-    def __init__(self, parent=None):
+    def __init__(self, scale=1.15, parent=None):
         super().__init__(parent)
         self.setAttribute(Qt.WA_TranslucentBackground, True)
         self._layout = QVBoxLayout(self)
@@ -1502,6 +1535,13 @@ class PlaylistView(QWidget):
         self._tracks = []
         self._active = -1
         self._filter = ""
+        self._scale = max(0.85, min(1.60, float(scale)))
+
+    def set_scale(self, scale):
+        self._scale = max(0.85, min(1.60, float(scale)))
+        for item in self.items:
+            item.set_scale(self._scale)
+        self.updateGeometry()
 
     def set_tracks(self, tracks):
         while self._layout.count():
@@ -1513,7 +1553,7 @@ class PlaylistView(QWidget):
         self.items = []
         self._tracks = list(tracks)
         for i, tr in enumerate(self._tracks):
-            item = TrackItem(i, tr, i + 1)
+            item = TrackItem(i, tr, i + 1, scale=self._scale)
             item.playRequested.connect(self.playRequested)
             item.removeRequested.connect(self.removeRequested)
             self._layout.addWidget(item)
@@ -1556,6 +1596,66 @@ class PlaylistView(QWidget):
     def set_phase(self, phase):
         if 0 <= self._active < len(self.items):
             self.items[self._active].set_phase(phase)
+
+
+class SidebarResizeHandle(QWidget):
+    """Subtle vertical drag handle between the library column and player area."""
+
+    dragged = Signal(int)
+    dragFinished = Signal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._hover = False
+        self._dragging = False
+        self._start_x = 0
+        self.setFixedWidth(10)
+        self.setCursor(Qt.SizeHorCursor)
+        self.setAttribute(Qt.WA_Hover, True)
+        self.setToolTip("Arraste para ajustar a largura da biblioteca")
+
+    def enterEvent(self, event):
+        self._hover = True
+        self.update()
+
+    def leaveEvent(self, event):
+        self._hover = False
+        self.update()
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self._dragging = True
+            self._start_x = int(event.globalPosition().x())
+            self.update()
+
+    def mouseMoveEvent(self, event):
+        if self._dragging:
+            gx = int(event.globalPosition().x())
+            dx = gx - self._start_x
+            if dx:
+                self._start_x = gx
+                self.dragged.emit(dx)
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.LeftButton and self._dragging:
+            self._dragging = False
+            self.update()
+            self.dragFinished.emit()
+
+    def paintEvent(self, event):
+        if not (self._hover or self._dragging):
+            return
+        t = _theme.current()
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        col = QColor(t.accent_hi if self._dragging else t.text3)
+        col.setAlpha(180 if self._dragging else 95)
+        p.setPen(Qt.NoPen)
+        p.setBrush(col)
+        h = min(64.0, self.height() * 0.25)
+        r = QRectF((self.width() - 3.0) / 2.0, (self.height() - h) / 2.0, 3.0, h)
+        p.drawRoundedRect(r, 1.5, 1.5)
+        p.end()
 
 
 # --------------------------------------------------------------------------
@@ -2229,7 +2329,7 @@ class AppearancePanel(GlassPanel):
 
         trow2 = QHBoxLayout()
         trow2.setSpacing(8)
-        trow2.addWidget(make_label("Bordas de vidro", 12.5, _theme.MEDIUM, "text2"))
+        trow2.addWidget(make_label("Bordas dos painéis", 12.5, _theme.MEDIUM, "text2"))
         trow2.addStretch(1)
         self._tint_val = make_label("20%", 12.5, _theme.DEMI, "text")
         trow2.addWidget(self._tint_val)
