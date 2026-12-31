@@ -11,7 +11,7 @@ from PySide6.QtCore import QEvent, QPoint, QRectF, QSize, Qt, QThread, QTimer, Q
 from PySide6.QtGui import QColor, QIcon, QPainter, QPixmap, QGuiApplication
 from PySide6.QtMultimedia import QMediaPlayer
 from PySide6.QtWidgets import (QApplication, QColorDialog, QFileDialog, QFrame, QHBoxLayout,
-                               QInputDialog, QLabel, QLineEdit, QMessageBox, QScrollArea,
+                               QInputDialog, QLabel, QLineEdit, QMenu, QMessageBox, QScrollArea,
                                QSizePolicy, QStackedWidget, QSystemTrayIcon, QVBoxLayout, QWidget)
 
 from fedra import APP_NAME, __version__, theme
@@ -1643,6 +1643,7 @@ class MainWindow(QWidget):
         apply_theme(self)
         self.topbar.brand.refresh()
         self.topbar.search.refresh_theme()
+        self.lyrics_panel.refresh_theme()
         self._sync_settings_ui()
         if self._tray_menu is not None:
             self._style_tray_menu()
@@ -1871,6 +1872,8 @@ class MainWindow(QWidget):
 
     def eventFilter(self, obj, event):
         if event.type() == QEvent.KeyPress:
+            if QApplication.activeModalWidget() is not None:
+                return super().eventFilter(obj, event)
             fw = QApplication.focusWidget()
             in_edit = isinstance(fw, QLineEdit)
             key = event.key()
@@ -2014,6 +2017,7 @@ def _selftest(out_path):
     """Hidden diagnostic: checks that bundled multimedia plugins can play a local file."""
     import json
     import math
+    import shutil
     import struct
     import tempfile
     import wave
@@ -2064,8 +2068,49 @@ def _selftest(out_path):
         os.remove(wav)
     except OSError:
         pass
+
+    # GUI startup smoke test: builds the full window with the tray path enabled
+    # (offscreen, isolated APPDATA) so import/init errors fail the selftest.
+    gui_ok = False
+    gui_dir = tempfile.mkdtemp(prefix="fedra_selftest_gui_")
+    old_appdata = os.environ.get("APPDATA")
+    orig_tray_avail = QSystemTrayIcon.isSystemTrayAvailable
+    try:
+        os.environ["APPDATA"] = gui_dir
+        QSystemTrayIcon.isSystemTrayAvailable = staticmethod(lambda: True)
+        gui_store = Store()
+        gui_state = gui_store.defaults()
+        gui_store.save(gui_state)
+        gui_loaded = gui_store.load()
+        gui_win = MainWindow(gui_store, gui_loaded)
+        gui_win.show()
+        app.processEvents()
+        gui_win.set_theme_name("light")
+        gui_win.set_theme_name("dark")
+        gui_win._navigate(("playlists", None))
+        gui_win._navigate(("settings", None))
+        gui_win._navigate(("library", None))
+        app.processEvents()
+        gui_ok = (gui_win._tray is not None and gui_win._tray_menu is not None
+                  and gui_win.isVisible())
+        gui_win._quitting = True
+        gui_win.close()
+        app.processEvents()
+        gui_win._shutdown()
+    except Exception as exc:
+        res["gui_error"] = repr(exc)
+    finally:
+        QSystemTrayIcon.isSystemTrayAvailable = orig_tray_avail
+        if old_appdata is not None:
+            os.environ["APPDATA"] = old_appdata
+        try:
+            shutil.rmtree(gui_dir, ignore_errors=True)
+        except Exception:
+            pass
+    res["gui_ok"] = bool(gui_ok)
+
     ok = ("PlayingState" in res["state"] and max_pos > 300 and dur > 2500
-          and res["buffers"] > 0)
+          and res["buffers"] > 0 and gui_ok)
     res["ok"] = ok
     try:
         with open(out_path, "w", encoding="utf-8") as f:

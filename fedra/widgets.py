@@ -1409,21 +1409,26 @@ class PlainLyrics(QWidget):
         self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self._scroll.viewport().setAutoFillBackground(False)
         self._lbl = QLabel("")
+        self._lbl.setProperty("role", "text2")
         self._lbl.setWordWrap(True)
         self._lbl.setAlignment(Qt.AlignLeft | Qt.AlignTop)
         self._lbl.setContentsMargins(18, 12, 18, 18)
         self._lbl.setTextFormat(Qt.RichText)
+        self._lbl.setStyleSheet("background:transparent;")
         self._scroll.setWidget(self._lbl)
         lay.addWidget(self._scroll)
 
     def set_lyrics(self, lyrics):
-        t = _theme.current()
         text = (lyrics.plain if lyrics else "").strip()
         lines = [html.escape(ln) if ln.strip() else "&nbsp;" for ln in text.splitlines()]
         self._lbl.setFont(_theme.font(14, _theme.REGULAR))
-        self._lbl.setStyleSheet(f"color:{rgba(t.text2)};background:transparent;")
         self._lbl.setText("<div style='line-height:170%;'>" + "<br>".join(lines) + "</div>")
         self._scroll.verticalScrollBar().setValue(0)
+
+    def refresh_theme(self):
+        self._lbl.style().unpolish(self._lbl)
+        self._lbl.style().polish(self._lbl)
+        self._lbl.update()
 
 
 class EmptyLyrics(QWidget):
@@ -1508,6 +1513,11 @@ class LyricsPanel(SurfaceCard):
             self._show_mode("plain")
         else:
             self._show_mode("empty")
+
+    def refresh_theme(self):
+        self._plain.refresh_theme()
+        self._synced.update()
+        self._empty.update()
 
     def set_position(self, seconds):
         if self._mode == "synced":
