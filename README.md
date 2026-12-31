@@ -21,7 +21,7 @@ Player de música offline para Windows com interface em vidro líquido inspirada
 - repetir desligado / todas / uma faixa
 - barra de progresso com busca, volume em percentual (0 a 100%) com curva suave, mudo, capa, artista e álbum
 - equalizador de 5 bandas com predefinições: Flat, Rock, Pop, Jazz, Clássico, Eletrônica, Grave, Vocal e Personalizado (botão ou tecla E)
-- ícone de nota musical visível em todas as faixas da biblioteca, com animação de equalizador na faixa atual
+- ícone de nota musical ao lado do título em todas as faixas da biblioteca, sem caixa ao redor, com animação de equalizador na faixa atual
 - painel de letras permanente ao lado da capa: quando não há `.lrc`, mostra um aviso com instrução em vez de sumir
 - letras em arquivo `.lrc` na pasta do áudio: sincronizadas (linha atual destacada, rolagem automática e clique na linha para pular) ou simples ao lado da capa; UTF-8 e Latin-1; o pareamento reconhece nomes diferentes do áudio (remove sufixos como `_private`, `(MP3_160K)`, `(Official Music Video)`, `No.12` e letras unicode estilizadas)
 - áudio em thread dedicada: interações na janela e o fechamento para a bandeja não cortam nem engasgam a reprodução
@@ -73,7 +73,7 @@ O ícone é gerado por `tools/make_icon.py`.
 O script `release.ps1` automatiza o ciclo completo: atualiza a versão em `lumen/__init__.py`, rebuilda o exe, roda o selftest de áudio, commita, envia para o GitHub, cria a tag e publica a release com o `Lumen.exe` anexado.
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File .\release.ps1 -Version 1.2.1 -Python "<caminho-do-python>"
+powershell -NoProfile -ExecutionPolicy Bypass -File .\release.ps1 -Version 1.2.2 -Python "<caminho-do-python>"
 ```
 
 Aceita `-Notes "texto"` ou `-NotesFile caminho.md` para notas da release.

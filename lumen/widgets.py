@@ -1434,53 +1434,35 @@ class TrackItem(QWidget):
             p.setBrush(QColor(t.track_hover))
             p.drawRoundedRect(r, 14, 14)
         h = self.height()
-        # leading music-note tile (with animated bars while playing)
-        tile = QRectF(4.0, h / 2.0 - 15.0, 38.0, 30.0)
+        # inline music note beside the title (with animated bars while playing)
         accent = QColor(t.accent_hi if t.dark else t.accent)
+        top = h / 2.0 - 16.0
+        tf = _theme.font(13, _theme.DEMI if self._active else _theme.MEDIUM)
+        tfm = QFontMetricsF(tf)
+        icon_cy = top + tfm.height() / 2.0
+        note_side = 16.0
+        note_x = 10.0 if self._active else 14.0
+        note_rect = QRectF(note_x, icon_cy - note_side / 2.0, note_side, note_side)
+        if self._active or self._hover:
+            icon_col = QColor(accent)
+        else:
+            icon_col = QColor(t.text2)
+            icon_col.setAlpha(232)
+        paint_icon(p, "note", note_rect, icon_col, 2.2)
         if self._active:
-            fill = QColor(accent)
-            fill.setAlpha(52)
-            p.setPen(Qt.NoPen)
-            p.setBrush(fill)
-            p.drawRoundedRect(tile, 10.0, 10.0)
-            edge = QColor(accent)
-            edge.setAlpha(135)
-            p.setBrush(Qt.NoBrush)
-            p.setPen(QPen(edge, 1.0))
-            p.drawRoundedRect(tile.adjusted(0.5, 0.5, -0.5, -0.5), 9.5, 9.5)
-            note_col = QColor(accent)
-            note_col.setAlpha(255)
-            paint_icon(p, "note", QRectF(tile.left() + 5.0, tile.center().y() - 7.5, 15.0, 15.0),
-                       note_col, 2.1)
-            bw, gap = 2.2, 1.7
-            bx = tile.left() + 21.5
-            base_y = tile.center().y() + 5.5
+            bw, gap = 2.2, 1.5
+            bx = note_rect.right() + 2.8
+            base_y = icon_cy + 6.0
             for i in range(3):
                 val = 0.5 + 0.5 * math.sin(self._phase + i * 1.6 + i * i * 0.3)
                 bh = 3.5 + 9.0 * val
                 p.setPen(Qt.NoPen)
                 p.setBrush(accent)
                 p.drawRoundedRect(QRectF(bx + i * (bw + gap), base_y - bh, bw, bh), 1.1, 1.1)
-        else:
-            tile_bg = QColor(t.chip_hover if self._hover else t.chip)
-            if t.dark and tile_bg.alpha() < 34:
-                tile_bg.setAlpha(34)
-            p.setPen(Qt.NoPen)
-            p.setBrush(tile_bg)
-            p.drawRoundedRect(tile, 10.0, 10.0)
-            if self._hover:
-                icon_col = QColor(t.accent_hi if t.dark else t.accent)
-            else:
-                icon_col = QColor(t.text2)
-                icon_col.setAlpha(225)
-            paint_icon(p, "note", QRectF(tile.center().x() - 9.0, tile.center().y() - 9.0, 18.0, 18.0),
-                       icon_col, 2.2)
         # text block
-        x = 50.0
+        x = 44.0
         dur_w = 46.0
         avail = max(10.0, self.width() - x - dur_w - 12.0)
-        top = h / 2.0 - 16.0
-        tf = _theme.font(13, _theme.DEMI if self._active else _theme.MEDIUM)
         af = _theme.font(11.5, _theme.REGULAR)
         p.setFont(tf)
         p.setPen(QColor(t.text))
