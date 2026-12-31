@@ -48,6 +48,16 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1 -Python "<caminho-do-python
 
 O ícone é gerado por `tools/make_icon.py`.
 
+## Publicar uma atualização
+
+O script `release.ps1` automatiza o ciclo completo: atualiza a versão em `lumen/__init__.py`, rebuilda o exe, roda o selftest de áudio, commita, envia para o GitHub, cria a tag e publica a release com o `Lumen.exe` anexado.
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\release.ps1 -Version 1.0.1 -Python "<caminho-do-python>"
+```
+
+Aceita `-Notes "texto"` ou `-NotesFile caminho.md` para notas da release.
+
 ## Licença
 
 MIT. Veja `LICENSE`.
