@@ -198,7 +198,6 @@ class MainWindow(QWidget):
         self.close_to_tray = bool(state.get("close_to_tray", True))
         self._quitting = False
         self._shutdown_done = False
-        self._native_hidden = False
         self._tray = None
         self._tray_menu = None
         self._tray_toggle_act = None
@@ -239,6 +238,10 @@ class MainWindow(QWidget):
         self._resize_backdrop_timer.setSingleShot(True)
         self._resize_backdrop_timer.setInterval(30)
         self._resize_backdrop_timer.timeout.connect(self._render_backdrop_after_resize)
+        self._restore_timer = QTimer(self)
+        self._restore_timer.setSingleShot(True)
+        self._restore_timer.setInterval(0)
+        self._restore_timer.timeout.connect(self._refresh_after_restore)
 
         self._build_ui()
         self._eq_timer = QTimer(self)
@@ -1329,50 +1332,33 @@ class MainWindow(QWidget):
             return False
 
     def _hide_to_tray(self):
-        """Hide the window without freezing audio.
+        """Hide the window without freezing audio or Qt's repaint state.
 
         Qt's QWidget.hide() on a frameless layered window can block for hundreds
         of milliseconds while holding the GIL, which starves the audio thread.
-        The native ShowWindow call releases the GIL, so playback keeps feeding.
+        ShowWindow(SW_HIDE) does that heavy work with the GIL released. Calling
+        QWidget.hide() right after is nearly instant and keeps Qt's window state
+        consistent, so a later show() always restores painting and input.
         """
         if self._use_native_hide():
             try:
                 hwnd = int(self.winId())
                 ctypes.windll.user32.ShowWindow(hwnd, 0)  # SW_HIDE
-                self._native_hidden = True
-                return
             except Exception:
-                self._native_hidden = False
+                pass
         self.hide()
 
     def _tray_restore(self):
-        if self._native_hidden:
-            try:
-                hwnd = int(self.winId())
-                ctypes.windll.user32.ShowWindow(hwnd, 5)  # SW_SHOW
-            except Exception:
-                pass
-            self._native_hidden = False
-            self.raise_()
-            self.activateWindow()
-            self.update()
-            return
         if self.isMinimized():
             self.showNormal()
         else:
             self.show()
         self.raise_()
         self.activateWindow()
+        self._restore_timer.start()
 
     def _tray_quit(self):
         self._quitting = True
-        if self._native_hidden:
-            self._native_hidden = False
-            self._shutdown()
-            app = QApplication.instance()
-            if app is not None:
-                app.quit()
-            return
         if self.isVisible():
             self.close()
         else:
@@ -1429,6 +1415,8 @@ class MainWindow(QWidget):
         super().changeEvent(event)
         if event.type() == QEvent.WindowStateChange and hasattr(self, "titlebar"):
             self._sync_window_chrome()
+            if not self.isMinimized() and self.isVisible() and hasattr(self, "_restore_timer"):
+                self._restore_timer.start()
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -1452,14 +1440,34 @@ class MainWindow(QWidget):
         QTimer.singleShot(0, self._after_show)
 
     def _after_show(self):
+        if not self.isVisible() or self.isMinimized():
+            return
         if hasattr(self, "_resize_backdrop_timer"):
             self._resize_backdrop_timer.stop()
         self.backdrop.render(self.width(), self.height(), self.devicePixelRatioF())
+        self._refresh_after_restore()
+
+    def _refresh_after_restore(self):
+        """Force a full repaint and re-map after show/restore/minimize.
+
+        On Windows a frameless translucent window can keep a stale snapshot
+        after being restored from the taskbar (or after being hidden): Qt's
+        WA_Mapped attribute is cleared while minimized/hidden and, when the
+        window is brought back by the shell, the backing store may stop
+        flushing to the screen. Restoring the attribute and repainting the
+        whole window guarantees the interface comes back alive.
+        """
+        if not self.isVisible() or self.isMinimized():
+            return
+        if not self.testAttribute(Qt.WA_Mapped):
+            self.setAttribute(Qt.WA_Mapped, True)
+        self._sync_window_chrome()
         self._place_panel()
         self._place_eq_panel()
-        self.update()
         for panel in self.findChildren(GlassPanel):
             panel.update()
+        self.update()
+        self.repaint()
 
     def paintEvent(self, event):
         t = theme.current()

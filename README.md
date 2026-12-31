@@ -26,6 +26,7 @@ Player de música offline para Windows com interface em vidro líquido inspirada
 - letras em arquivo `.lrc` na pasta do áudio: sincronizadas (linha atual destacada, rolagem automática e clique na linha para pular) ou simples ao lado da capa; UTF-8 e Latin-1; o pareamento reconhece nomes diferentes do áudio (remove sufixos como `_private`, `(MP3_160K)`, `(Official Music Video)`, `No.12` e letras unicode estilizadas)
 - áudio em thread dedicada: interações na janela e o fechamento para a bandeja não cortam nem engasgam a reprodução
 - bandeja do sistema: o X esconde para a bandeja por padrão e a música continua tocando sem falhas; menu com mostrar, tocar/pausar, anterior, próxima e sair; opção "Ao fechar" (Bandeja ou Sair) em Personalizar
+- ao restaurar da bandeja ou depois de minimizar e reabrir, a interface é redesenhada por completo e continua respondendo normalmente
 - fotos de fundo com opacidade padrão de 88%
 - retoma a última faixa, tema, cor de destaque, bordas do vidro, fotos, opacidade, volume, equalizador e preferências ao reabrir
 - janela sem moldura, arrastável, redimensionável, minimizar, maximizar e fechar
@@ -72,7 +73,7 @@ O ícone é gerado por `tools/make_icon.py`.
 O script `release.ps1` automatiza o ciclo completo: atualiza a versão em `lumen/__init__.py`, rebuilda o exe, roda o selftest de áudio, commita, envia para o GitHub, cria a tag e publica a release com o `Lumen.exe` anexado.
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File .\release.ps1 -Version 1.2.0 -Python "<caminho-do-python>"
+powershell -NoProfile -ExecutionPolicy Bypass -File .\release.ps1 -Version 1.2.1 -Python "<caminho-do-python>"
 ```
 
 Aceita `-Notes "texto"` ou `-NotesFile caminho.md` para notas da release.
