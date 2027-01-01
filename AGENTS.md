@@ -16,11 +16,17 @@ estiver expirada ou se algo falhar de forma que exija uma decisao do dono.
 4. Publicar:
 
    ```powershell
-   powershell -NoProfile -ExecutionPolicy Bypass -File .\release.ps1 -Version X.Y.Z
+   powershell -NoProfile -ExecutionPolicy Bypass -File .\release.ps1 -Version X.Y.Z -NotesFile .\notas.md
    ```
 
    O `release.ps1` confere a versao do `Cargo.toml`, rebuilda `dist\FedraMusic.exe` via `build.ps1`,
    commita (`release vX.Y.Z`), envia branch e tag `vX.Y.Z` e cria a release em `escautis/Fedra` com `FedraMusic.exe` anexado.
+
+   Notas da release (obrigatorio de agora em diante): escrever um arquivo de notas em portugues, em markdown,
+   com as novidades e correcoes da versao (reescrita, mudancas de interface, correcoes, compatibilidade,
+   o que ficou de fora), e passa-lo em `-NotesFile`. O script anexa o SHA-256 do exe se faltar.
+   A release `v3.0.0` teve as notas editadas manualmente uma unica vez; de agora em diante cada versao
+   e uma release nova com suas proprias notas.
 
 5. Responder com links do repo, da release e do download direto, mais o que mudou.
 
@@ -28,6 +34,7 @@ estiver expirada ou se algo falhar de forma que exija uma decisao do dono.
 
 - Semver `X.Y.Z`: correcao/ajuste visual sobe Z, recurso novo sobe Y, mudanca grande sobe X.
 - O repositorio e publico: `escautis/Fedra`, branch `main`. O historico anterior (versao Python, ate `v2.1.0`) foi preservado no mesmo repositorio (antes chamado `escautis/Lumen`).
+- Tags e releases ja publicadas sao imutaveis: nunca mover tag, nunca reaproveitar versao, nunca editar notas de release antiga. Qualquer mudanca entra numa versao nova.
 - Nunca commitar `target/`, `dist/` ou `*.pdb`; o exe vai somente como asset da release.
 - O executavel de teste final fica em `dist\FedraMusic.exe` (ignorado pelo git).
 - `README.md` deve refletir recursos novos e atalhos.

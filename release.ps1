@@ -1,6 +1,7 @@
 param(
     [Parameter(Mandatory = $true)][string]$Version,
     [string]$Repo = "escautis/Fedra",
+    [string]$NotesFile = "",
     [switch]$SkipBuild,
     [switch]$NoPush
 )
@@ -57,7 +58,16 @@ try {
         if ($pushMain -ne 0) { throw "git push main falhou" }
         if ($pushTag -ne 0) { throw "git push tag falhou" }
         # 4. GitHub release with the exe attached
+        # Release notes: use -NotesFile when given (novidades + correcoes em
+        # portugues); always append the exe SHA-256 when it is not in the file.
         $notes = "Fedra Music v$version`n`nSHA-256: $sha"
+        if ($NotesFile) {
+            if (-not (Test-Path $NotesFile)) { throw "arquivo de notas nao encontrado: $NotesFile" }
+            $notes = (Get-Content $NotesFile -Raw -Encoding UTF8).TrimEnd()
+            if ($notes -notmatch [regex]::Escape($sha)) {
+                $notes = "$notes`n`nSHA-256 do FedraMusic.exe: $sha"
+            }
+        }
         $prevEap = $ErrorActionPreference
         $ErrorActionPreference = "Continue"
         & $gh release view $tag -R $Repo *> $null
