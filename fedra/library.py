@@ -5,16 +5,18 @@ import codecs
 import difflib
 import json
 import os
+import queue
 import re
 import shutil
+import threading
 import unicodedata
 import uuid
 from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from PySide6.QtCore import Qt
-from PySide6.QtGui import QImage, QPixmap
+from PySide6.QtCore import QCoreApplication, QObject, Qt, Signal, Slot
+from PySide6.QtGui import QImage, QImageReader, QPixmap
 
 AUDIO_EXTS = {".mp3", ".flac", ".wav", ".m4a", ".aac", ".ogg", ".opus", ".aiff", ".aif"}
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif"}
@@ -131,6 +133,8 @@ SORT_MODES = (
     "album_desc",
     "duration_asc",
     "duration_desc",
+    "plays_desc",
+    "plays_asc",
 )
 
 
@@ -185,40 +189,74 @@ def _embedded_cover_data(path):
     return data
 
 
-def cover_for(path):
-    key = os.path.normcase(os.path.abspath(path))
-    hit = _cover_cache.get(key)
-    if hit is not None:
-        _cover_cache.move_to_end(key)
-        return hit
-    pm = None
-    data = _embedded_cover_data(path)
+def _decode_cover_image(path):
+    """Decode embedded/folder cover art into a QImage (safe off the GUI thread)."""
+    try:
+        data = _embedded_cover_data(path)
+    except Exception:
+        data = None
     if data:
         img = QImage()
-        if img.loadFromData(data):
-            pm = QPixmap.fromImage(img)
-    if pm is None:
-        folder = Path(path).parent
         try:
-            candidates = sorted(os.listdir(folder))
-        except OSError:
-            candidates = []
-        for name in candidates:
-            stem, ext = os.path.splitext(name)
-            if ext.lower() in IMAGE_EXTS and stem.lower().replace(" ", "") in COVER_NAMES:
-                cand = QPixmap(os.path.join(folder, name))
-                if not cand.isNull():
-                    pm = cand
-                    break
+            if img.loadFromData(data) and not img.isNull():
+                return img
+        except Exception:
+            pass
+    folder = Path(path).parent
+    try:
+        candidates = sorted(os.listdir(folder))
+    except OSError:
+        candidates = []
+    for name in candidates:
+        stem, ext = os.path.splitext(name)
+        if ext.lower() in IMAGE_EXTS and stem.lower().replace(" ", "") in COVER_NAMES:
+            try:
+                reader = QImageReader(os.path.join(folder, name))
+                reader.setAutoTransform(True)
+                img = reader.read()
+                if not img.isNull():
+                    return img
+            except Exception:
+                continue
+    return None
+
+
+def cover_for(path):
+    key = os.path.normcase(os.path.abspath(path))
+    if key in _cover_cache:
+        hit = _cover_cache[key]
+        _cover_cache.move_to_end(key)
+        return hit
+    img = _decode_cover_image(path)
+    pm = QPixmap.fromImage(img) if img is not None and not img.isNull() else None
     _cover_cache[key] = pm
     while len(_cover_cache) > 80:
         _cover_cache.popitem(last=False)
     return pm
 
 
+def _thumb_key(path, size=128):
+    return (os.path.normcase(os.path.abspath(path)), int(size))
+
+
+def peek_thumb(path, size=128):
+    """Return a cached thumbnail QPixmap (or None) without doing any I/O."""
+    key = _thumb_key(path, size)
+    if key in _thumb_cache:
+        hit = _thumb_cache[key]
+        _thumb_cache.move_to_end(key)
+        return hit
+    return None
+
+
+def thumb_ready(path, size=128):
+    """True once the thumbnail lookup finished (including 'no cover')."""
+    return _thumb_key(path, size) in _thumb_cache
+
+
 def thumb_for(path, size=112):
-    """Return a cached square-bounded thumbnail QPixmap (or None) for list rows."""
-    key = (os.path.normcase(os.path.abspath(path)), int(size))
+    """Return a cached thumbnail QPixmap (or None) for list rows (synchronous)."""
+    key = _thumb_key(path, size)
     if key in _thumb_cache:
         hit = _thumb_cache[key]
         _thumb_cache.move_to_end(key)
@@ -226,11 +264,92 @@ def thumb_for(path, size=112):
     pm = cover_for(path)
     thumb = None
     if pm is not None and not pm.isNull():
-        thumb = pm.scaled(size, size, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation)
+        thumb = pm.scaled(int(size), int(size), Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation)
     _thumb_cache[key] = thumb
     while len(_thumb_cache) > 500:
         _thumb_cache.popitem(last=False)
     return thumb
+
+
+# ---- asynchronous thumbnail loader (keeps cover I/O off the GUI/audio path)
+_thumb_queue = queue.Queue()
+_thumb_pending = set()
+_thumb_lock = threading.Lock()
+_thumb_thread = None
+_thumb_bus = None
+
+
+class _ThumbBus(QObject):
+    # emitted from the worker thread, delivered queued on the GUI thread
+    _loaded = Signal(str, int, object)
+    # emitted on the GUI thread after the cache was updated
+    ready = Signal(str, int)
+
+    def __init__(self):
+        super().__init__()
+        self._loaded.connect(self._on_loaded)
+
+    @Slot(str, int, object)
+    def _on_loaded(self, path_key, size, image):
+        key = (str(path_key), int(size))
+        pm = None
+        try:
+            if image is not None and not image.isNull():
+                pm = QPixmap.fromImage(image)
+        except Exception:
+            pm = None
+        _thumb_cache[key] = pm
+        _thumb_cache.move_to_end(key)
+        while len(_thumb_cache) > 500:
+            _thumb_cache.popitem(last=False)
+        with _thumb_lock:
+            _thumb_pending.discard(key)
+        self.ready.emit(str(path_key), int(size))
+
+
+def thumb_bus():
+    global _thumb_bus
+    if _thumb_bus is None:
+        _thumb_bus = _ThumbBus()
+        app = QCoreApplication.instance()
+        if app is not None and _thumb_bus.thread() is not app.thread():
+            _thumb_bus.moveToThread(app.thread())
+    return _thumb_bus
+
+
+def _thumb_worker():
+    while True:
+        path_key, size, full_path = _thumb_queue.get()
+        img = None
+        try:
+            img = _decode_cover_image(full_path)
+            if img is not None and not img.isNull():
+                img = img.scaled(int(size), int(size), Qt.KeepAspectRatioByExpanding,
+                                 Qt.SmoothTransformation)
+        except Exception:
+            img = None
+        try:
+            bus = _thumb_bus
+            if bus is not None:
+                bus._loaded.emit(str(path_key), int(size), img)
+        except Exception:
+            pass
+
+
+def request_thumb(path, size=128):
+    """Queue an asynchronous thumbnail load; the GUI is notified via thumb_bus().ready."""
+    global _thumb_thread
+    bus = thumb_bus()
+    key = _thumb_key(path, size)
+    with _thumb_lock:
+        if key in _thumb_cache or key in _thumb_pending:
+            return bus
+        _thumb_pending.add(key)
+        _thumb_queue.put((key[0], int(size), os.path.abspath(path)))
+    if _thumb_thread is None or not _thumb_thread.is_alive():
+        _thumb_thread = threading.Thread(target=_thumb_worker, name="FedraThumbs", daemon=True)
+        _thumb_thread.start()
+    return bus
 
 
 # --------------------------------------------------------------------------
@@ -530,6 +649,7 @@ class Store:
         base = os.environ.get("APPDATA") or str(Path.home())
         self.base = Path(base)
         self.dir = self.base / "FedraMusic"
+        self.backgrounds_dir = self.dir / "backgrounds"
         self.legacy_state_path = self.base / "Lumen" / "state.json"
         self.dir.mkdir(parents=True, exist_ok=True)
         self.state_path = self.dir / "state.json"
@@ -558,7 +678,43 @@ class Store:
             "list_scale": 1.0,
             "sidebar_width": 410,
             "show_lyrics": True,
+            "play_counts": {},
+            "bg_photo": "",
+            "bg_opacity": 0.55,
+            "surface_opacity": 0.80,
         }
+
+    # ---- background photo files ---------------------------------------
+    def background_path(self, name):
+        if not name:
+            return ""
+        base = os.path.basename(str(name))
+        if not base:
+            return ""
+        cand = self.backgrounds_dir / base
+        return str(cand) if cand.is_file() else ""
+
+    def import_background(self, src_path):
+        """Copy an image into the app data folder and return its stored name."""
+        ext = os.path.splitext(str(src_path))[1].lower()
+        if ext not in IMAGE_EXTS:
+            ext = ".png"
+        self.backgrounds_dir.mkdir(parents=True, exist_ok=True)
+        name = f"bg_{uuid.uuid4().hex[:12]}{ext}"
+        dst = self.backgrounds_dir / name
+        shutil.copyfile(str(src_path), str(dst))
+        return name
+
+    def remove_background(self, name):
+        if not name:
+            return
+        base = os.path.basename(str(name))
+        if not base:
+            return
+        try:
+            (self.backgrounds_dir / base).unlink()
+        except OSError:
+            pass
 
     def load(self):
         from .audio import (EQ_PRESET_GAINS, EQ_PRESET_KEYS, clamp_gains, legacy_volume_to_new)
@@ -578,11 +734,26 @@ class Store:
         except Exception:
             raw = {}
         if migrating:
-            # Start Fedra Music with its signature violet accent unless user explicitly picked one later
+            # Start Fedra Music with the monochrome identity unless the user picks a color later
             data["accent_color"] = DEFAULT_ACCENT
             data["size"] = [1320, 780]
             data["sidebar_width"] = max(360, int(raw.get("sidebar_width", 410) or 410))
             data["list_scale"] = 1.0
+            try:
+                photos = raw.get("photos") or []
+                idx = int(raw.get("photo_index", 0) or 0)
+                if isinstance(photos, list) and photos and 0 <= idx < len(photos):
+                    src = photos[idx]
+                    if not os.path.isabs(str(src)):
+                        src = self.base / "Lumen" / "backgrounds" / str(src)
+                    if os.path.isfile(str(src)):
+                        data["bg_photo"] = self.import_background(str(src))
+                        try:
+                            data["bg_opacity"] = max(0.0, min(1.0, float(raw.get("opacity", 0.55))))
+                        except Exception:
+                            data["bg_opacity"] = 0.55
+            except Exception:
+                pass
 
         tracks = []
         seen = set()
@@ -655,7 +826,11 @@ class Store:
         data["close_to_tray"] = bool(data.get("close_to_tray", True))
         data["tray_hint_shown"] = bool(data.get("tray_hint_shown", False))
         data["show_lyrics"] = bool(data.get("show_lyrics", True))
-        data["accent_color"] = normalize_accent(data.get("accent_color", DEFAULT_ACCENT))
+        accent = normalize_accent(data.get("accent_color", DEFAULT_ACCENT))
+        # The old violet was the v2.0 default, never chosen explicitly; move it to monochrome.
+        if accent.upper() == "#8E72F2":
+            accent = DEFAULT_ACCENT
+        data["accent_color"] = accent
         if data.get("sort_mode") not in SORT_MODES:
             data["sort_mode"] = "added"
         try:
@@ -666,6 +841,39 @@ class Store:
             data["sidebar_width"] = max(300, min(720, int(data.get("sidebar_width", 410))))
         except Exception:
             data["sidebar_width"] = 410
+
+        # Play counts (most/least played sorting)
+        counts = {}
+        raw_counts = data.get("play_counts")
+        if isinstance(raw_counts, dict):
+            for key, val in raw_counts.items():
+                if not isinstance(key, str) or not key:
+                    continue
+                try:
+                    n = int(val)
+                except Exception:
+                    continue
+                if n > 0:
+                    counts[key] = min(n, 1000000000)
+                if len(counts) >= 10000:
+                    break
+        data["play_counts"] = counts
+
+        # Background photo + glass opacities
+        photo_name = str(data.get("bg_photo") or "").strip()
+        if photo_name:
+            photo_name = os.path.basename(photo_name)
+            if not (self.backgrounds_dir / photo_name).is_file():
+                photo_name = ""
+        data["bg_photo"] = photo_name
+        try:
+            data["bg_opacity"] = max(0.0, min(1.0, float(data.get("bg_opacity", 0.55))))
+        except Exception:
+            data["bg_opacity"] = 0.55
+        try:
+            data["surface_opacity"] = max(0.0, min(1.0, float(data.get("surface_opacity", 0.80))))
+        except Exception:
+            data["surface_opacity"] = 0.80
 
         if raw and not raw.get("volume_v2"):
             data["volume"] = legacy_volume_to_new(data["volume"])

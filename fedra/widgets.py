@@ -1,4 +1,4 @@
-"""Fedra Music UI widgets: matte dark obsidian cards, crisp vector icons, and violet accents."""
+"""Fedra Music UI widgets: monochrome liquid-glass panels, crisp vector icons."""
 
 import bisect
 import html
@@ -7,7 +7,7 @@ import os
 
 from PySide6.QtCore import (QEasingCurve, QPoint, QPointF, QRectF, QSize, Qt,
                             QVariantAnimation, Signal)
-from PySide6.QtGui import (QColor, QFontMetricsF, QLinearGradient, QPainter,
+from PySide6.QtGui import (QBrush, QColor, QFontMetricsF, QLinearGradient, QPainter,
                            QPainterPath, QPen, QPixmap)
 from PySide6.QtWidgets import (QColorDialog, QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit,
                                QMenu, QScrollArea, QSizePolicy, QVBoxLayout, QWidget)
@@ -15,8 +15,9 @@ from PySide6.QtWidgets import (QColorDialog, QFrame, QGridLayout, QHBoxLayout, Q
 from . import theme as _theme
 from .audio import (EQ_BAND_LABELS, EQ_MAX_DB, EQ_MIN_DB, EQ_PRESET_GAINS, EQ_PRESETS,
                     clamp_gains)
+from .backdrop import backdrop
 from .icons import paint_icon
-from .library import thumb_for
+from .library import peek_thumb, request_thumb, thumb_bus, thumb_ready
 
 _DEFAULT_COVER = None
 
@@ -33,6 +34,79 @@ def default_cover():
 def rgba(color):
     c = QColor(color)
     return f"rgba({c.red()},{c.green()},{c.blue()},{c.alpha()})"
+
+
+def color_alpha(color, alpha):
+    c = QColor(color)
+    c.setAlpha(max(0, min(255, int(round(alpha)))))
+    return c
+
+
+def paint_glass_panel(p, widget, rect, radius, t, *, alt=False, border=True, hover=False,
+                      accent=False, mul=1.0, glass=True, base_color=None, border_color=None,
+                      shadow=False):
+    """Paint a monochrome liquid-glass surface.
+
+    When a background photo is active the frosted photo under the panel is drawn
+    first, then a translucent gradient tint, a soft top sheen and a hairline border.
+    """
+    r = QRectF(rect)
+    radius = float(radius)
+    path = QPainterPath()
+    path.addRoundedRect(r, radius, radius)
+    alpha = max(0.0, min(1.0, backdrop.surface_opacity() * float(mul)))
+
+    if shadow and alpha > 0.05:
+        for i, (spread, av) in enumerate(((6.0, 20), (3.0, 26), (1.0, 32))):
+            sp = QColor(0, 0, 0, int(av * alpha))
+            p.setPen(Qt.NoPen)
+            p.setBrush(sp)
+            p.drawRoundedRect(r.adjusted(-spread * 0.5, -spread * 0.25 + 1.5, spread * 0.5,
+                                         spread * 0.9 + 1.5), radius + spread * 0.5, radius + spread * 0.5)
+
+    if glass:
+        backdrop.paint_glass(p, widget, r, path, t, t.surface, alpha)
+
+    base = QColor(base_color) if base_color is not None else QColor(t.surface_alt if alt else t.surface)
+    if hover:
+        lift = QColor(255, 255, 255) if t.dark else QColor(0, 0, 0)
+        base = _theme.mix(base, lift, 0.07 if t.dark else 0.035)
+
+    if alpha > 0.002:
+        top_src = _theme.mix(base, QColor(255, 255, 255), 0.11 if t.dark else 0.0)
+        bot_src = _theme.mix(base, QColor(0, 0, 0), 0.07 if t.dark else 0.028)
+        a = int(round(255.0 * alpha))
+        grad = QLinearGradient(r.left(), r.top(), r.left(), r.bottom())
+        grad.setColorAt(0.0, color_alpha(top_src, min(255, a + (10 if t.dark else 0))))
+        grad.setColorAt(0.55, color_alpha(base, a))
+        grad.setColorAt(1.0, color_alpha(bot_src, a))
+        p.setPen(Qt.NoPen)
+        p.setBrush(QBrush(grad))
+        p.drawPath(path)
+        if glass and alpha > 0.04:
+            p.save()
+            p.setClipPath(path)
+            hs = min(30.0, max(8.0, r.height() * 0.42))
+            sheen = QLinearGradient(0.0, r.top(), 0.0, r.top() + hs)
+            sheen.setColorAt(0.0, QColor(255, 255, 255, 34 if t.dark else 170))
+            sheen.setColorAt(0.35, QColor(255, 255, 255, 12 if t.dark else 62))
+            sheen.setColorAt(1.0, QColor(255, 255, 255, 0))
+            p.fillRect(QRectF(r.left(), r.top(), r.width(), hs), sheen)
+            p.restore()
+
+    if border and (alpha > 0.002 or border_color is not None or accent or hover):
+        if border_color is not None:
+            bc = QColor(border_color)
+        elif accent:
+            bc = color_alpha(t.accent, 128 if t.dark else 118)
+        elif hover:
+            bc = color_alpha(t.accent, 70 if t.dark else 58)
+        else:
+            bc = color_alpha(t.border, 225 if t.dark else 235)
+        p.setPen(QPen(bc, 1.0))
+        p.setBrush(Qt.NoBrush)
+        p.drawPath(path)
+    return path
 
 
 def _scroll_qss(t):
@@ -58,7 +132,7 @@ def apply_theme(root):
         f"QLabel{{background:transparent;color:{rgba(t.text)};}}"
         f"QLabel[role='text2']{{color:{rgba(t.text2)};}}"
         f"QLabel[role='text3']{{color:{rgba(t.text3)};}}"
-        f"QLabel[role='accent']{{color:{rgba(t.accent_hi)};}}"
+        f"QLabel[role='accent']{{color:{rgba(t.accent)};}}"
         f"QLabel[role='badge']{{color:{rgba(t.text2)};background:{rgba(t.surface_alt)};"
         f"border:1px solid {rgba(t.border)};border-radius:5px;padding:2px 6px;}}"
         f"QToolTip{{background:{t.menu_bg};color:{rgba(t.text)};"
@@ -126,11 +200,11 @@ def _paint_fallback_cover(p, rect, radius, t, big=False):
         return
     p.save()
     p.setClipPath(path)
-    p.fillRect(rect, QColor(0, 0, 0) if t.dark else QColor(28, 26, 36))
+    p.fillRect(rect, QColor(10, 10, 12) if t.dark else QColor(30, 30, 34))
     isz = rect.width() * (0.48 if big else 0.56)
     c = rect.center()
     paint_icon(p, "hat", QRectF(c.x() - isz / 2.0, c.y() - isz / 2.0, isz, isz),
-               QColor(225, 223, 232), 1.6)
+               QColor(232, 232, 236), 1.6)
     p.restore()
 
 
@@ -139,9 +213,9 @@ def _paint_fallback_cover(p, rect, radius, t, big=False):
 # --------------------------------------------------------------------------
 
 class SurfaceCard(QWidget):
-    """Matte dark rounded container panel with a crisp 1px border."""
+    """Liquid-glass rounded container panel (translucent, frosted, hairline border)."""
 
-    def __init__(self, radius=12, alt=False, border=True, parent=None):
+    def __init__(self, radius=16, alt=False, border=True, parent=None):
         super().__init__(parent)
         self._radius = float(radius)
         self._alt = bool(alt)
@@ -153,10 +227,7 @@ class SurfaceCard(QWidget):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing, True)
         r = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
-        bg = t.surface_alt if self._alt else t.surface
-        p.setBrush(bg)
-        p.setPen(QPen(t.border, 1.0) if self._border else Qt.NoPen)
-        p.drawRoundedRect(r, self._radius, self._radius)
+        paint_glass_panel(p, self, r, self._radius, t, alt=self._alt, border=self._border)
         p.end()
 
 
@@ -169,7 +240,9 @@ class HLine(QWidget):
     def paintEvent(self, event):
         t = _theme.current()
         p = QPainter(self)
-        p.fillRect(self.rect(), t.border)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        col = color_alpha(t.border, 190 if t.dark else 220)
+        p.fillRect(self.rect(), col)
         p.end()
 
 
@@ -273,16 +346,30 @@ class IconButton(QWidget):
         p.setRenderHint(QPainter.Antialiasing, True)
         r = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
         if self._down and self._enabled:
-            p.setPen(Qt.NoPen)
-            p.setBrush(t.danger if self._danger_hover else t.surface_active)
+            if self._danger_hover:
+                p.setPen(Qt.NoPen)
+                p.setBrush(color_alpha(t.danger, 210))
+            else:
+                c = color_alpha(t.surface_active, 235 if t.dark else 220)
+                p.setPen(QPen(color_alpha(t.border_strong, 160), 1.0))
+                p.setBrush(c)
             p.drawRoundedRect(r, self._radius, self._radius)
         elif self._hover and self._enabled:
-            p.setPen(Qt.NoPen)
-            p.setBrush(t.danger if self._danger_hover else t.surface_hover)
-            p.drawRoundedRect(r, self._radius, self._radius)
+            if self._danger_hover:
+                p.setPen(Qt.NoPen)
+                p.setBrush(t.danger)
+            else:
+                c = color_alpha(t.surface_hover, 210 if t.dark else 190)
+                p.setPen(QPen(color_alpha(t.border_strong, 110), 1.0))
+                p.setBrush(c)
+                p.drawRoundedRect(r, self._radius, self._radius)
         elif self._bg:
-            p.setPen(QPen(t.border, 1.0))
-            p.setBrush(t.surface_alt)
+            g = QLinearGradient(r.topLeft(), r.bottomLeft())
+            bg_a = int(round(255 * min(1.0, backdrop.surface_opacity() * 0.85)))
+            g.setColorAt(0.0, color_alpha(_theme.mix(t.surface_alt, QColor(255, 255, 255), 0.08 if t.dark else 0.0), bg_a))
+            g.setColorAt(1.0, color_alpha(t.surface_alt, bg_a))
+            p.setPen(QPen(color_alpha(t.border, 210), 1.0))
+            p.setBrush(QBrush(g))
             p.drawRoundedRect(r, self._radius, self._radius)
 
         if not self._enabled:
@@ -291,7 +378,7 @@ class IconButton(QWidget):
         elif self._hover and self._danger_hover:
             col = QColor(255, 255, 255)
         elif self._active:
-            col = QColor(t.accent_hi if t.dark else t.accent)
+            col = QColor(t.accent)
         elif self._hover:
             col = QColor(t.text)
         else:
@@ -305,7 +392,7 @@ class IconButton(QWidget):
 
         if self._active and self._active_dot:
             p.setPen(Qt.NoPen)
-            p.setBrush(t.accent_hi if t.dark else t.accent)
+            p.setBrush(t.accent)
             p.drawEllipse(QPointF(self.width() / 2.0, self.height() - 5.0), 2.0, 2.0)
         p.end()
 
@@ -370,28 +457,46 @@ class PillButton(QWidget):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing, True)
         r = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
-        rad = 9.0
+        rad = max(8.0, r.height() / 2.0)
         if self._style == "primary":
-            bg = t.accent_hi if (self._hover and self._enabled) else t.accent
-            if self._down and self._enabled:
-                bg = _theme.mix(t.accent, QColor(0, 0, 0), 0.16)
+            top = _theme.mix(t.accent, t.accent_hi, 0.72 if (self._hover and self._enabled) else 0.38)
+            bot = _theme.mix(t.accent, QColor(0, 0, 0), 0.14 if (self._down and self._enabled) else 0.0)
+            if not self._enabled:
+                top = color_alpha(top, 90)
+                bot = color_alpha(bot, 90)
+            grad = QLinearGradient(r.topLeft(), r.bottomLeft())
+            grad.setColorAt(0.0, top)
+            grad.setColorAt(1.0, bot)
             fg = QColor(t.on_accent)
+            if not self._enabled:
+                fg.setAlpha(120)
+            path = QPainterPath()
+            path.addRoundedRect(r, rad, rad)
             p.setPen(Qt.NoPen)
+            p.setBrush(QBrush(grad))
+            p.drawPath(path)
+            if self._enabled:
+                p.save()
+                p.setClipPath(path)
+                sheen = QLinearGradient(0, r.top(), 0, r.top() + r.height() * 0.55)
+                sheen.setColorAt(0.0, QColor(255, 255, 255, 62))
+                sheen.setColorAt(1.0, QColor(255, 255, 255, 0))
+                p.fillRect(r, sheen)
+                p.restore()
         elif self._style == "danger":
-            bg = QColor(t.danger)
-            bg.setAlpha(42 if not self._hover else 72)
+            bg = color_alpha(t.danger, 46 if not self._hover else 76)
             fg = QColor(t.danger)
-            p.setPen(QPen(QColor(t.danger.red(), t.danger.green(), t.danger.blue(), 110), 1.0))
+            if not self._enabled:
+                fg.setAlpha(110)
+            p.setPen(QPen(color_alpha(t.danger, 115), 1.0))
+            p.setBrush(bg)
+            p.drawRoundedRect(r, rad, rad)
         else:
-            bg = t.surface_active if self._down else (t.surface_hover if self._hover else t.surface_alt)
-            fg = QColor(t.text)
-            p.setPen(QPen(t.border_strong if self._hover else t.border, 1.0))
-        if not self._enabled:
-            bg = QColor(bg)
-            bg.setAlpha(max(20, bg.alpha() // 2))
-            fg.setAlpha(110)
-        p.setBrush(bg)
-        p.drawRoundedRect(r, rad, rad)
+            paint_glass_panel(p, self, r, rad, t, alt=True, hover=(self._hover and self._enabled),
+                              border=True, glass=False, mul=0.92 if not self._down else 1.0)
+            fg = QColor(t.text if self._hover else t.text2)
+            if not self._enabled:
+                fg.setAlpha(110)
 
         fm = QFontMetricsF(self._font)
         tw = fm.horizontalAdvance(self._text)
@@ -482,7 +587,7 @@ class PlayButton(QWidget):
 
 
 class SeekSlider(QWidget):
-    """Sleek horizontal violet slider for seek progress and volume."""
+    """Sleek horizontal glass slider for seek progress, volume and opacities."""
 
     valueChanged = Signal(float)
     dragStarted = Signal()
@@ -624,9 +729,8 @@ class SegmentedControl(QWidget):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing, True)
         r = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
-        p.setBrush(t.surface_alt)
-        p.setPen(QPen(t.border, 1.0))
-        p.drawRoundedRect(r, 8, 8)
+        rad = r.height() / 2.0
+        paint_glass_panel(p, self, r, rad, t, alt=True, border=True, glass=False, mul=0.82)
         n = max(1, len(self._labels))
         sw = (self.width() - 6.0) / n
         f = _theme.font(12, _theme.DEMI)
@@ -634,15 +738,19 @@ class SegmentedControl(QWidget):
         fm = QFontMetricsF(f)
         for i, lbl in enumerate(self._labels):
             sr = QRectF(3.0 + i * sw, 3.0, sw, self.height() - 6.0)
+            srad = sr.height() / 2.0
             if i == self._index:
+                g = QLinearGradient(sr.topLeft(), sr.bottomLeft())
+                g.setColorAt(0.0, _theme.mix(t.accent, t.accent_hi, 0.4))
+                g.setColorAt(1.0, t.accent)
                 p.setPen(Qt.NoPen)
-                p.setBrush(t.accent)
-                p.drawRoundedRect(sr, 6, 6)
+                p.setBrush(QBrush(g))
+                p.drawRoundedRect(sr, srad, srad)
                 p.setPen(t.on_accent)
             elif i == self._hover:
                 p.setPen(Qt.NoPen)
-                p.setBrush(t.surface_hover)
-                p.drawRoundedRect(sr, 6, 6)
+                p.setBrush(color_alpha(t.surface_hover, 180))
+                p.drawRoundedRect(sr, srad, srad)
                 p.setPen(t.text)
             else:
                 p.setPen(t.text2)
@@ -657,10 +765,10 @@ class SearchBox(QWidget):
 
     def __init__(self, placeholder="Buscar", parent=None):
         super().__init__(parent)
-        self.setFixedHeight(32)
+        self.setFixedHeight(34)
         self.setAttribute(Qt.WA_TranslucentBackground, True)
         lay = QHBoxLayout(self)
-        lay.setContentsMargins(32, 0, 8, 0)
+        lay.setContentsMargins(34, 0, 10, 0)
         lay.setSpacing(4)
         self.edit = QLineEdit()
         self.edit.setPlaceholderText(placeholder)
@@ -699,11 +807,18 @@ class SearchBox(QWidget):
         p.setRenderHint(QPainter.Antialiasing, True)
         r = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
         focused = self.edit.hasFocus()
-        p.setBrush(t.input_bg)
-        p.setPen(QPen(t.accent if focused else t.border, 1.0))
-        p.drawRoundedRect(r, 8, 8)
-        paint_icon(p, "search", QRectF(10, (self.height() - 14) / 2.0, 14, 14),
-                   t.accent_hi if focused else t.text3, 1.8)
+        rad = r.height() / 2.0
+        alpha = max(0.0, min(1.0, backdrop.surface_opacity() * 0.88))
+        base = t.input_bg
+        top = _theme.mix(base, QColor(255, 255, 255), 0.06 if t.dark else 0.25)
+        grad = QLinearGradient(r.left(), r.top(), r.left(), r.bottom())
+        grad.setColorAt(0.0, color_alpha(top, int(255 * alpha)))
+        grad.setColorAt(1.0, color_alpha(base, int(255 * alpha)))
+        p.setBrush(QBrush(grad))
+        p.setPen(QPen(color_alpha(t.accent, 130) if focused else color_alpha(t.border, 215), 1.0))
+        p.drawRoundedRect(r, rad, rad)
+        paint_icon(p, "search", QRectF(12, (self.height() - 14) / 2.0, 14, 14),
+                   t.accent if focused else t.text3, 1.8)
         p.end()
 
 
@@ -721,7 +836,7 @@ class NavItem(QWidget):
         self._active = False
         self._hover = False
         self._badge = ""
-        self.setFixedHeight(36)
+        self.setFixedHeight(38)
         self.setCursor(Qt.PointingHandCursor)
         self.setAttribute(Qt.WA_Hover, True)
         self.setFocusPolicy(Qt.NoFocus)
@@ -754,22 +869,26 @@ class NavItem(QWidget):
         t = _theme.current()
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing, True)
-        r = QRectF(self.rect()).adjusted(0, 1, 0, -1)
+        r = QRectF(self.rect()).adjusted(0.5, 1.5, -0.5, -1.5)
+        rad = 11.0
+        if self._active:
+            base = _theme.mix(t.surface_active, t.accent, 0.10 if t.dark else 0.08)
+            paint_glass_panel(p, self, r, rad, t, base_color=base, border=True,
+                              glass=False, mul=0.96)
+        elif self._hover:
+            paint_glass_panel(p, self, r, rad, t, base_color=t.surface_hover, border=False,
+                              glass=False, mul=0.62)
         if self._active:
             p.setPen(Qt.NoPen)
-            p.setBrush(t.surface_active)
-            p.drawRoundedRect(r, 8, 8)
-        elif self._hover:
-            p.setPen(Qt.NoPen)
-            p.setBrush(t.surface_hover)
-            p.drawRoundedRect(r, 8, 8)
-        ic = t.text if self._active else (t.text if self._hover else t.text2)
-        paint_icon(p, self._icon, QRectF(12, (self.height() - 17) / 2.0, 17, 17), ic, 1.8)
+            p.setBrush(t.accent)
+            p.drawRoundedRect(QRectF(6.0, (self.height() - 15.0) / 2.0, 3.0, 15.0), 1.5, 1.5)
+        ic = t.text if (self._active or self._hover) else t.text2
+        paint_icon(p, self._icon, QRectF(16, (self.height() - 17) / 2.0, 17, 17), ic, 1.8)
         f = _theme.font(13, _theme.DEMI if self._active else _theme.MEDIUM)
         fm = QFontMetricsF(f)
         p.setFont(f)
-        p.setPen(t.text if self._active else (t.text if self._hover else t.text2))
-        p.drawText(QPointF(38, self.height() / 2.0 + (fm.ascent() - fm.descent()) / 2.0), self._text)
+        p.setPen(t.text if (self._active or self._hover) else t.text2)
+        p.drawText(QPointF(42, self.height() / 2.0 + (fm.ascent() - fm.descent()) / 2.0), self._text)
         if self._badge:
             bf = _theme.font(11, _theme.MEDIUM)
             bfm = QFontMetricsF(bf)
@@ -865,7 +984,7 @@ class HeroCover(QWidget):
         x = (self.width() - side) / 2.0
         y = (self.height() - side) / 2.0
         rect = QRectF(x, y, side, side).adjusted(0.5, 0.5, -0.5, -0.5)
-        rad = 10.0
+        rad = 16.0
         if self._cover is not None and not self._cover.isNull():
             _paint_cover_pixmap(p, self._cover, rect, rad)
         else:
@@ -873,7 +992,7 @@ class HeroCover(QWidget):
         path = QPainterPath()
         path.addRoundedRect(rect, rad, rad)
         p.setBrush(Qt.NoBrush)
-        p.setPen(QPen(t.border, 1.0))
+        p.setPen(QPen(color_alpha(t.border, 220), 1.0))
         p.drawPath(path)
         p.end()
 
@@ -895,7 +1014,7 @@ class MiniCover(QWidget):
         p.setRenderHint(QPainter.Antialiasing, True)
         p.setRenderHint(QPainter.SmoothPixmapTransform, True)
         r = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
-        rad = 6.0
+        rad = 8.0
         if self._cover is not None and not self._cover.isNull():
             _paint_cover_pixmap(p, self._cover, r, rad)
         else:
@@ -903,7 +1022,7 @@ class MiniCover(QWidget):
         path = QPainterPath()
         path.addRoundedRect(r, rad, rad)
         p.setBrush(Qt.NoBrush)
-        p.setPen(QPen(t.border, 1.0))
+        p.setPen(QPen(color_alpha(t.border, 200), 1.0))
         p.drawPath(path)
         p.end()
 
@@ -932,7 +1051,14 @@ class TrackRow(QWidget):
         self._hover = False
         self._thumb = None
         self._thumb_loaded = False
+        self._thumb_key = os.path.normcase(os.path.abspath(track.path))
         self._phase = 0.0
+        if thumb_ready(track.path, 128):
+            self._thumb = peek_thumb(track.path, 128)
+            self._thumb_loaded = True
+        else:
+            # Load cover art off the GUI thread; paintEvent only reads the cache.
+            request_thumb(track.path, 128)
         self.setFixedHeight(max(44, int(round(52 * self._scale))))
         self.setCursor(Qt.PointingHandCursor)
         self.setAttribute(Qt.WA_Hover, True)
@@ -1008,13 +1134,18 @@ class TrackRow(QWidget):
         elif chosen is act_remove:
             self.removeRequested.emit(self.track.path)
 
-    def _ensure_thumb(self):
-        if not self._thumb_loaded:
+    def refresh_thumb(self):
+        """Called on the GUI thread after the async thumbnail loader finishes."""
+        if thumb_ready(self.track.path, 128):
+            self._thumb = peek_thumb(self.track.path, 128)
             self._thumb_loaded = True
-            try:
-                self._thumb = thumb_for(self.track.path, 128)
-            except Exception:
-                self._thumb = None
+        self.update()
+
+    def _ensure_thumb(self):
+        # Backwards-compatible helper: never performs disk I/O.
+        if not self._thumb_loaded and thumb_ready(self.track.path, 128):
+            self._thumb = peek_thumb(self.track.path, 128)
+            self._thumb_loaded = True
         return self._thumb
 
     def paintEvent(self, event):
@@ -1030,15 +1161,21 @@ class TrackRow(QWidget):
     def _paint_row(self, p, t, s):
         p.setRenderHint(QPainter.Antialiasing, True)
         p.setRenderHint(QPainter.SmoothPixmapTransform, True)
-        r = QRectF(self.rect()).adjusted(0.0, 1.0, 0.0, -1.0)
+        r = QRectF(self.rect()).adjusted(0.5, 1.0, -0.5, -1.0)
         if self._active:
-            p.setPen(Qt.NoPen)
-            p.setBrush(t.surface_active)
-            p.drawRoundedRect(r, 8, 8)
+            c1 = color_alpha(t.accent, 30 if t.dark else 20)
+            c2 = color_alpha(t.accent, 14 if t.dark else 9)
+            g = QLinearGradient(r.topLeft(), r.bottomRight())
+            g.setColorAt(0.0, c1)
+            g.setColorAt(1.0, c2)
+            p.setPen(QPen(color_alpha(t.accent, 46 if t.dark else 34), 1.0))
+            p.setBrush(QBrush(g))
+            p.drawRoundedRect(r, 11, 11)
         elif self._hover:
+            c = color_alpha(t.surface_hover, 155 if t.dark else 150)
             p.setPen(Qt.NoPen)
-            p.setBrush(t.surface_hover)
-            p.drawRoundedRect(r, 8, 8)
+            p.setBrush(c)
+            p.drawRoundedRect(r, 11, 11)
 
         h = self.height()
         cov_side = max(28.0, round(36.0 * s))
@@ -1103,7 +1240,7 @@ class TrackRow(QWidget):
         top = (h - block_h) / 2.0
 
         p.setFont(tf)
-        p.setPen(t.accent_hi if (self._active and t.dark) else (t.accent if self._active else t.text))
+        p.setPen(t.accent if self._active else t.text)
         title_txt = tfm.elidedText(self.track.title, Qt.ElideRight, title_w)
         p.drawText(QPointF(x, top + tfm.ascent()), title_txt)
 
@@ -1153,6 +1290,18 @@ class TrackListView(QWidget):
         self._fav_keys = set()
         self._playlists = []
         self._in_playlist = False
+        self._rows_by_key = {}
+        self._thumb_bus = thumb_bus()
+        self._thumb_bus.ready.connect(self._on_thumb_ready)
+
+    def _on_thumb_ready(self, path_key, size):
+        if int(size) != 128:
+            return
+        for row in self._rows_by_key.get(str(path_key), ()):
+            try:
+                row.refresh_thumb()
+            except RuntimeError:
+                pass
 
     def set_scale(self, scale):
         self._scale = max(0.85, min(1.60, float(scale)))
@@ -1177,33 +1326,40 @@ class TrackListView(QWidget):
             self._playlists = list(playlists)
         self._in_playlist = bool(in_playlist)
 
-        while self._layout.count():
-            it = self._layout.takeAt(0)
-            w = it.widget()
-            if w is not None:
-                w.setParent(None)
-                w.deleteLater()
-        self.rows = []
-        for tr in tracks:
-            nk = os.path.normcase(os.path.abspath(tr.path))
-            row = TrackRow(
-                tr,
-                scale=self._scale,
-                active=(nk == self._active_key),
-                playing=self._playing,
-                favorite=(nk in self._fav_keys),
-                playlists=self._playlists,
-                in_playlist=self._in_playlist,
-            )
-            row.playRequested.connect(self.playRequested)
-            row.favoriteRequested.connect(self.favoriteRequested)
-            row.removeRequested.connect(self.removeRequested)
-            row.addToPlaylistRequested.connect(self.addToPlaylistRequested)
-            row.newPlaylistWithTrackRequested.connect(self.newPlaylistWithTrackRequested)
-            self._layout.addWidget(row)
-            self.rows.append(row)
-        self._layout.addStretch(1)
-        self._apply_filter()
+        self.setUpdatesEnabled(False)
+        try:
+            for i in range(self._layout.count() - 1, -1, -1):
+                it = self._layout.takeAt(i)
+                w = it.widget()
+                if w is not None:
+                    w.hide()
+                    w.setParent(None)
+                    w.deleteLater()
+            self.rows = []
+            self._rows_by_key = {}
+            for tr in tracks:
+                nk = os.path.normcase(os.path.abspath(tr.path))
+                row = TrackRow(
+                    tr,
+                    scale=self._scale,
+                    active=(nk == self._active_key),
+                    playing=self._playing,
+                    favorite=(nk in self._fav_keys),
+                    playlists=self._playlists,
+                    in_playlist=self._in_playlist,
+                )
+                row.playRequested.connect(self.playRequested)
+                row.favoriteRequested.connect(self.favoriteRequested)
+                row.removeRequested.connect(self.removeRequested)
+                row.addToPlaylistRequested.connect(self.addToPlaylistRequested)
+                row.newPlaylistWithTrackRequested.connect(self.newPlaylistWithTrackRequested)
+                self._layout.addWidget(row)
+                self.rows.append(row)
+                self._rows_by_key.setdefault(nk, []).append(row)
+            self._layout.addStretch(1)
+            self._apply_filter()
+        finally:
+            self.setUpdatesEnabled(True)
 
     def set_filter(self, text):
         self._filter = (text or "").strip().lower()
@@ -1243,7 +1399,7 @@ class TrackListView(QWidget):
 
 
 # --------------------------------------------------------------------------
-# lyrics panel (left-aligned, electric violet active line)
+# lyrics panel (left-aligned, accent-highlighted active line)
 # --------------------------------------------------------------------------
 
 class SyncedLyrics(QWidget):
@@ -1471,7 +1627,7 @@ class LyricsPanel(SurfaceCard):
     lineActivated = Signal(float)
 
     def __init__(self, parent=None):
-        super().__init__(radius=12, parent=parent)
+        super().__init__(radius=18, parent=parent)
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(0)
@@ -1566,15 +1722,19 @@ class ChipButton(QWidget):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing, True)
         r = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        rad = r.height() / 2.0
         if self._active:
+            g = QLinearGradient(r.topLeft(), r.bottomLeft())
+            g.setColorAt(0.0, _theme.mix(t.accent, t.accent_hi, 0.4))
+            g.setColorAt(1.0, t.accent)
             p.setPen(Qt.NoPen)
-            p.setBrush(t.accent)
+            p.setBrush(QBrush(g))
+            p.drawRoundedRect(r, rad, rad)
             fg = t.on_accent
         else:
-            p.setPen(QPen(t.border_strong if self._hover else t.border, 1.0))
-            p.setBrush(t.surface_hover if self._hover else t.surface_alt)
+            paint_glass_panel(p, self, r, rad, t, alt=True, hover=self._hover, border=True,
+                              glass=False, mul=0.80)
             fg = t.text if self._hover else t.text2
-        p.drawRoundedRect(r, 7, 7)
         fm = QFontMetricsF(self._font)
         p.setFont(self._font)
         p.setPen(fg)
@@ -1748,7 +1908,7 @@ class EQPopup(SurfaceCard):
     closeRequested = Signal()
 
     def __init__(self, parent=None):
-        super().__init__(radius=12, alt=False, border=True, parent=parent)
+        super().__init__(radius=18, alt=False, border=True, parent=parent)
         self.setFixedWidth(404)
         lay = QVBoxLayout(self)
         lay.setContentsMargins(16, 14, 16, 14)
@@ -1824,18 +1984,33 @@ class ColorSwatch(QWidget):
         if self._custom:
             p.setPen(QPen(t.border_strong, 1.2))
             g = QLinearGradient(cx - r, cy - r, cx + r, cy + r)
-            g.setColorAt(0.0, QColor("#F472B6"))
-            g.setColorAt(0.5, QColor("#8E72F2"))
-            g.setColorAt(1.0, QColor("#38BDF8"))
+            g.setColorAt(0.0, QColor("#A8A8AE"))
+            g.setColorAt(0.5, QColor("#5A5A62"))
+            g.setColorAt(1.0, QColor("#E8E8EC"))
             p.setBrush(g)
             p.drawEllipse(QPointF(cx, cy), r, r)
             paint_icon(p, "plus", QRectF(cx - 5, cy - 5, 10, 10), QColor(255, 255, 255), 2.2)
+        elif _theme.is_neutral_accent(self._hex):
+            p.setPen(QPen(color_alpha(t.border_strong, 200), 1.0))
+            p.setBrush(QColor("#F4F4F5"))
+            p.drawEllipse(QPointF(cx, cy), r, r)
+            p.save()
+            clip = QPainterPath()
+            clip.addEllipse(QPointF(cx, cy), r, r)
+            p.setClipPath(clip)
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor("#18181B"))
+            p.drawPie(QRectF(cx - r, cy - r, r * 2, r * 2), 180 * 16, 180 * 16)
+            p.restore()
+            if self._active:
+                paint_icon(p, "check", QRectF(cx - 5, cy - 5, 10, 10), QColor(0, 0, 0), 3.6)
+                paint_icon(p, "check", QRectF(cx - 5, cy - 5, 10, 10), QColor(255, 255, 255), 1.9)
         else:
             p.setPen(Qt.NoPen)
             p.setBrush(QColor(self._hex))
             p.drawEllipse(QPointF(cx, cy), r, r)
             if self._active:
-                fg = QColor(18, 16, 24) if _theme.luminance(self._hex) > 0.6 else QColor(255, 255, 255)
+                fg = QColor(18, 18, 20) if _theme.luminance(self._hex) > 0.6 else QColor(255, 255, 255)
                 paint_icon(p, "check", QRectF(cx - 5, cy - 5, 10, 10), fg, 2.3)
         p.end()
 
@@ -1846,11 +2021,11 @@ class PlaylistCard(SurfaceCard):
     deleteRequested = Signal(str)
 
     def __init__(self, pid, name, count, builtin=False, cover=None, parent=None):
-        super().__init__(radius=10, alt=True, border=True, parent=parent)
+        super().__init__(radius=16, alt=True, border=True, parent=parent)
         self.pid = pid
         self._hover = False
         self._cover = cover
-        self.setFixedHeight(74)
+        self.setFixedHeight(78)
         self.setCursor(Qt.PointingHandCursor)
         self.setAttribute(Qt.WA_Hover, True)
 
@@ -1896,7 +2071,6 @@ class PlaylistCard(SurfaceCard):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing, True)
         r = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
-        p.setBrush(t.surface_hover if self._hover else t.surface_alt)
-        p.setPen(QPen(t.accent if self._hover else t.border, 1.0))
-        p.drawRoundedRect(r, self._radius, self._radius)
+        paint_glass_panel(p, self, r, self._radius, t, alt=True, hover=self._hover,
+                          border=True, accent=self._hover)
         p.end()

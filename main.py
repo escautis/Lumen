@@ -1,4 +1,4 @@
-"""Fedra Music - offline desktop music player with matte obsidian UI."""
+"""Fedra Music - offline desktop music player with a monochrome liquid-glass UI."""
 
 import ctypes
 import os
@@ -8,7 +8,7 @@ import time
 import uuid
 
 from PySide6.QtCore import QEvent, QPoint, QRectF, QSize, Qt, QThread, QTimer, QUrl, Signal
-from PySide6.QtGui import QColor, QIcon, QPainter, QPixmap, QGuiApplication
+from PySide6.QtGui import QColor, QIcon, QImage, QPainter, QPixmap, QGuiApplication
 from PySide6.QtMultimedia import QMediaPlayer
 from PySide6.QtWidgets import (QApplication, QColorDialog, QFileDialog, QFrame, QHBoxLayout,
                                QInputDialog, QLabel, QLineEdit, QMenu, QMessageBox, QScrollArea,
@@ -16,6 +16,7 @@ from PySide6.QtWidgets import (QApplication, QColorDialog, QFileDialog, QFrame, 
 
 from fedra import APP_NAME, __version__, theme
 from fedra.audio import (AudioEngine, EQ_PRESET_GAINS, EQ_PRESET_KEYS, clamp_gains)
+from fedra.backdrop import backdrop
 from fedra.icons import paint_icon
 from fedra.library import (AUDIO_EXTS, IMAGE_EXTS, SORT_MODES, Store, cover_for,
                            lyrics_for, read_track)
@@ -23,7 +24,7 @@ from fedra.widgets import (ColorSwatch, EQPopup, EQWidget, ElidedLabel, HeroCove
                            IconButton, LyricsPanel, MiniCover, NavItem, PillButton,
                            PlayButton, PlaylistCard, ResizeHandle, SearchBox, SeekSlider,
                            SegmentedControl, SurfaceCard, TrackListView, apply_theme,
-                           make_label, rgba, set_default_cover, styled_menu)
+                           make_label, paint_glass_panel, rgba, set_default_cover, styled_menu)
 
 FAVORITES_ID = "__favorites__"
 
@@ -121,6 +122,15 @@ class TopBar(QWidget):
         lay.addWidget(self.btn_min)
         lay.addWidget(self.btn_max)
         lay.addWidget(self.btn_close)
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+
+    def paintEvent(self, event):
+        t = theme.current()
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        r = QRectF(self.rect()).adjusted(8.5, 4.5, -8.5, -4.5)
+        paint_glass_panel(p, self, r, 17.0, t, alt=False, border=True, glass=True, mul=0.74)
+        p.end()
 
     def mousePressEvent(self, event):
         if event.button() == Qt.LeftButton and not self.win.isMaximized():
@@ -143,11 +153,36 @@ class TopBar(QWidget):
 class MainWindow(QWidget):
     def __init__(self, store, state):
         super().__init__()
+        try:
+            if sys.getswitchinterval() > 0.0005:
+                sys.setswitchinterval(0.0005)
+        except Exception:
+            pass
         self.store = store
         self.state = state
         self.theme_name = state.get("theme", "dark")
         self.accent_color = theme.normalize_accent(state.get("accent_color", theme.DEFAULT_ACCENT))
         theme.set_theme(self.theme_name, self.accent_color)
+
+        # Monochrome liquid-glass backdrop settings
+        self.bg_photo = str(state.get("bg_photo") or "")
+        try:
+            self.bg_opacity = max(0.0, min(1.0, float(state.get("bg_opacity", 0.55))))
+        except Exception:
+            self.bg_opacity = 0.55
+        try:
+            self.surface_opacity = max(0.0, min(1.0, float(state.get("surface_opacity", 0.80))))
+        except Exception:
+            self.surface_opacity = 0.80
+        backdrop.set_photo_opacity(self.bg_opacity)
+        backdrop.set_surface_opacity(self.surface_opacity)
+        bg_path = self.store.background_path(self.bg_photo)
+        if not (bg_path and backdrop.set_photo(bg_path)):
+            if self.bg_photo:
+                self.bg_photo = ""
+                self.state["bg_photo"] = ""
+            backdrop.set_photo("")
+        self.bg_photo_path = backdrop.photo_path
 
         # Load default Fedra cover art
         cov_file = resource_path(os.path.join("assets", "default_cover.png"))
@@ -168,6 +203,16 @@ class MainWindow(QWidget):
         self.playlists = [dict(pl, tracks=list(pl.get("tracks") or []))
                           for pl in (state.get("playlists") or [])]
         self.recent = list(state.get("recent") or [])
+        raw_counts = state.get("play_counts")
+        self.play_counts = {}
+        if isinstance(raw_counts, dict):
+            for k, v in raw_counts.items():
+                try:
+                    n = int(v)
+                except Exception:
+                    continue
+                if isinstance(k, str) and k and n > 0:
+                    self.play_counts[k] = n
 
         # Playback state
         self.queue = list(self.tracks)  # currently active playback list
@@ -273,7 +318,7 @@ class MainWindow(QWidget):
         body_host = QWidget()
         body_host.setAttribute(Qt.WA_TranslucentBackground, True)
         self.body_layout = QHBoxLayout(body_host)
-        self.body_layout.setContentsMargins(12, 2, 12, 10)
+        self.body_layout.setContentsMargins(12, 4, 12, 10)
         self.body_layout.setSpacing(0)
 
         self._build_sidebar()
@@ -301,8 +346,13 @@ class MainWindow(QWidget):
         root.addWidget(body_host, 1)
 
         self._build_dock()
-        root.addWidget(self.dock_sep)
-        root.addWidget(self.dock)
+        self.dock_wrap = QWidget(self)
+        self.dock_wrap.setAttribute(Qt.WA_TranslucentBackground, True)
+        dw = QVBoxLayout(self.dock_wrap)
+        dw.setContentsMargins(12, 2, 12, 12)
+        dw.setSpacing(0)
+        dw.addWidget(self.dock)
+        root.addWidget(self.dock_wrap)
 
         self.eq_popup = EQPopup(self)
         self.eq_popup.hide()
@@ -310,7 +360,7 @@ class MainWindow(QWidget):
         self.eq_popup.closeRequested.connect(self.eq_popup.hide)
 
     def _build_sidebar(self):
-        self.sidebar = SurfaceCard(radius=12, parent=self)
+        self.sidebar = SurfaceCard(radius=18, parent=self)
         self.sidebar.setFixedWidth(self._clamped_sidebar_width(self.sidebar_width))
         sb = QVBoxLayout(self.sidebar)
         sb.setContentsMargins(10, 10, 10, 10)
@@ -388,7 +438,7 @@ class MainWindow(QWidget):
         sb.addWidget(self.list_stack, 1)
 
     def _build_center(self):
-        self.center_card = SurfaceCard(radius=12, parent=self)
+        self.center_card = SurfaceCard(radius=18, parent=self)
         cl = QVBoxLayout(self.center_card)
         cl.setContentsMargins(0, 0, 0, 0)
         cl.setSpacing(0)
@@ -484,7 +534,7 @@ class MainWindow(QWidget):
         lay.addWidget(make_label("Configurações", 22, theme.BOLD, "text"))
 
         # Appearance card
-        app_card = SurfaceCard(radius=10, alt=True, border=True)
+        app_card = SurfaceCard(radius=16, alt=True, border=True)
         al = QVBoxLayout(app_card)
         al.setContentsMargins(16, 14, 16, 14)
         al.setSpacing(12)
@@ -511,10 +561,51 @@ class MainWindow(QWidget):
         self.custom_swatch.customRequested.connect(self._pick_custom_accent)
         arow.addWidget(self.custom_swatch)
         al.addLayout(arow)
+
+        bg_line = HLine()
+        al.addWidget(bg_line)
+
+        bg_row = QHBoxLayout()
+        bg_row.setSpacing(8)
+        bg_col = QVBoxLayout()
+        bg_col.setSpacing(2)
+        bg_col.addWidget(make_label("Foto de fundo", 12.5, theme.MEDIUM, "text2"))
+        self.bg_name_lbl = ElidedLabel("Nenhuma foto escolhida", 11.5, theme.REGULAR, "text3")
+        bg_col.addWidget(self.bg_name_lbl)
+        bg_row.addLayout(bg_col, 1)
+        self.bg_pick_btn = PillButton("Escolher foto", icon="image", height=32)
+        self.bg_pick_btn.clicked.connect(self.choose_background_photo)
+        bg_row.addWidget(self.bg_pick_btn)
+        self.bg_remove_btn = PillButton("Remover", icon="trash", style="danger", height=32)
+        self.bg_remove_btn.clicked.connect(self.remove_background_photo)
+        bg_row.addWidget(self.bg_remove_btn)
+        al.addLayout(bg_row)
+
+        p_row = QHBoxLayout()
+        p_row.addWidget(make_label("Opacidade da foto", 12.5, theme.MEDIUM, "text2"))
+        p_row.addStretch(1)
+        self.set_bg_opacity_val = make_label("55%", 12.5, theme.DEMI, "accent")
+        p_row.addWidget(self.set_bg_opacity_val)
+        al.addLayout(p_row)
+        self.set_bg_opacity_slider = SeekSlider(height=20, track_h=4.0, knob_r=6.0)
+        self.set_bg_opacity_slider.valueChanged.connect(self._on_settings_bg_opacity)
+        self.set_bg_opacity_slider.dragEnded.connect(lambda _: self._save())
+        al.addWidget(self.set_bg_opacity_slider)
+
+        g_row = QHBoxLayout()
+        g_row.addWidget(make_label("Opacidade das abas e painéis", 12.5, theme.MEDIUM, "text2"))
+        g_row.addStretch(1)
+        self.set_glass_opacity_val = make_label("80%", 12.5, theme.DEMI, "accent")
+        g_row.addWidget(self.set_glass_opacity_val)
+        al.addLayout(g_row)
+        self.set_glass_opacity_slider = SeekSlider(height=20, track_h=4.0, knob_r=6.0)
+        self.set_glass_opacity_slider.valueChanged.connect(self._on_settings_glass_opacity)
+        self.set_glass_opacity_slider.dragEnded.connect(lambda _: self._save())
+        al.addWidget(self.set_glass_opacity_slider)
         lay.addWidget(app_card)
 
         # Library & Scale card
-        lib_card = SurfaceCard(radius=10, alt=True, border=True)
+        lib_card = SurfaceCard(radius=16, alt=True, border=True)
         ll = QVBoxLayout(lib_card)
         ll.setContentsMargins(16, 14, 16, 14)
         ll.setSpacing(12)
@@ -558,7 +649,7 @@ class MainWindow(QWidget):
         lay.addWidget(lib_card)
 
         # Equalizer card
-        eq_card = SurfaceCard(radius=10, alt=True, border=True)
+        eq_card = SurfaceCard(radius=16, alt=True, border=True)
         el = QVBoxLayout(eq_card)
         el.setContentsMargins(16, 14, 16, 14)
         el.setSpacing(10)
@@ -575,7 +666,7 @@ class MainWindow(QWidget):
         lay.addWidget(eq_card)
 
         # System card
-        sys_card = SurfaceCard(radius=10, alt=True, border=True)
+        sys_card = SurfaceCard(radius=16, alt=True, border=True)
         sl = QVBoxLayout(sys_card)
         sl.setContentsMargins(16, 14, 16, 14)
         sl.setSpacing(10)
@@ -599,11 +690,10 @@ class MainWindow(QWidget):
         self.settings_scroll.setWidget(host)
 
     def _build_dock(self):
-        self.dock_sep = HLine(self)
-        self.dock = QWidget(self)
-        self.dock.setFixedHeight(84)
+        self.dock = SurfaceCard(radius=22, parent=self)
+        self.dock.setFixedHeight(76)
         dl = QHBoxLayout(self.dock)
-        dl.setContentsMargins(14, 10, 14, 10)
+        dl.setContentsMargins(16, 8, 16, 8)
         dl.setSpacing(14)
 
         # Left: mini track info
@@ -716,7 +806,10 @@ class MainWindow(QWidget):
     def paintEvent(self, event):
         t = theme.current()
         p = QPainter(self)
-        p.fillRect(self.rect(), t.window_bg)
+        if backdrop.has_photo():
+            backdrop.paint_window(p, self.rect(), t)
+        else:
+            p.fillRect(self.rect(), t.window_bg)
         p.end()
 
     # -------------------------------------------------------------- audio
@@ -763,6 +856,13 @@ class MainWindow(QWidget):
         w_ratio = (self.sidebar_width - 300) / (720 - 300)
         self.set_width_slider.set_value(w_ratio)
         self.set_width_val.setText(f"{int(self.sidebar_width)} px")
+        self.set_bg_opacity_slider.set_value(self.bg_opacity)
+        self.set_bg_opacity_val.setText(f"{int(round(self.bg_opacity * 100))}%")
+        self.set_glass_opacity_slider.set_value(self.surface_opacity)
+        self.set_glass_opacity_val.setText(f"{int(round(self.surface_opacity * 100))}%")
+        has_bg = bool(self.bg_photo)
+        self.bg_name_lbl.setText(f"Foto ativa · {self.bg_photo}" if has_bg else "Nenhuma foto escolhida")
+        self.bg_remove_btn.set_enabled(has_bg)
         self._syncing_settings = False
 
     def _update_repeat_btn(self):
@@ -852,6 +952,11 @@ class MainWindow(QWidget):
             items.sort(key=lambda tr: ((tr.album or "\uffff").casefold(), tr.title.casefold()), reverse=rev)
         elif mode.startswith("duration_"):
             items.sort(key=lambda tr: (float(tr.duration or 0.0), tr.title.casefold()), reverse=rev)
+        elif mode.startswith("plays_"):
+            counts = self.play_counts
+            items.sort(key=lambda tr: (int(counts.get(norm_key(tr.path), 0)),
+                                       tr.title.casefold(), tr.display_artist.casefold()),
+                       reverse=rev)
         return items
 
     def _refresh_sidebar_view(self):
@@ -1097,6 +1202,7 @@ class MainWindow(QWidget):
             self.shuffle_queue.remove(nk)
 
         if autoplay:
+            self.play_counts[nk] = int(self.play_counts.get(nk, 0)) + 1
             self.recent = [p for p in self.recent if norm_key(p) != nk]
             self.recent.insert(0, tr.path)
             self.recent = self.recent[:100]
@@ -1488,6 +1594,84 @@ class MainWindow(QWidget):
             return
         self.set_sidebar_width(int(round(300 + ratio * (720 - 300))), save=False)
 
+    # ---------------------------------------------- background & glass
+    def _on_settings_bg_opacity(self, val):
+        if self._syncing_settings:
+            return
+        self.set_bg_opacity(float(val))
+
+    def _on_settings_glass_opacity(self, val):
+        if self._syncing_settings:
+            return
+        self.set_surface_opacity(float(val))
+
+    def set_bg_opacity(self, value, save=True):
+        self.bg_opacity = max(0.0, min(1.0, float(value)))
+        backdrop.set_photo_opacity(self.bg_opacity)
+        self._sync_settings_ui()
+        self.update()
+        for w in self.findChildren(QWidget):
+            if w.isVisible():
+                w.update()
+        if save:
+            self._schedule_save()
+
+    def set_surface_opacity(self, value, save=True):
+        self.surface_opacity = max(0.0, min(1.0, float(value)))
+        backdrop.set_surface_opacity(self.surface_opacity)
+        self._sync_settings_ui()
+        self._repaint_glass()
+        if save:
+            self._schedule_save()
+
+    def _repaint_glass(self):
+        self.update()
+        for w in self.findChildren(QWidget):
+            if w.isVisible():
+                w.update()
+
+    def choose_background_photo(self):
+        exts = " ".join(f"*{e}" for e in sorted(IMAGE_EXTS))
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Escolher foto de fundo", "", f"Imagens ({exts});;Todos os arquivos (*.*)"
+        )
+        if not path:
+            return
+        try:
+            name = self.store.import_background(path)
+        except Exception:
+            name = ""
+        if not name:
+            return
+        full = self.store.background_path(name)
+        if not (full and backdrop.set_photo(full)):
+            try:
+                self.store.remove_background(name)
+            except Exception:
+                pass
+            return
+        old = self.bg_photo
+        self.bg_photo = name
+        self.bg_photo_path = backdrop.photo_path
+        if old and old != name:
+            self.store.remove_background(old)
+        self.state["bg_photo"] = name
+        self._sync_settings_ui()
+        self._repaint_glass()
+        self._save()
+
+    def remove_background_photo(self):
+        old = self.bg_photo
+        self.bg_photo = ""
+        self.bg_photo_path = ""
+        backdrop.set_photo("")
+        if old:
+            self.store.remove_background(old)
+        self.state["bg_photo"] = ""
+        self._sync_settings_ui()
+        self._repaint_glass()
+        self._save()
+
     def set_sort_mode(self, mode):
         if mode not in SORT_MODES or mode == self.sort_mode:
             return
@@ -1510,6 +1694,9 @@ class MainWindow(QWidget):
             None,
             ("duration_asc", "Duração (menor → maior)"),
             ("duration_desc", "Duração (maior → menor)"),
+            None,
+            ("plays_desc", "Mais tocadas"),
+            ("plays_asc", "Menos tocadas"),
         ]
         actions = {}
         for item in options:
@@ -1958,6 +2145,10 @@ class MainWindow(QWidget):
         self.state["list_scale"] = float(self.list_scale)
         self.state["sidebar_width"] = int(self.sidebar_width)
         self.state["show_lyrics"] = bool(self.show_lyrics)
+        self.state["play_counts"] = {str(k): int(v) for k, v in self.play_counts.items() if int(v) > 0}
+        self.state["bg_photo"] = self.bg_photo
+        self.state["bg_opacity"] = float(self.bg_opacity)
+        self.state["surface_opacity"] = float(self.surface_opacity)
         self.state["volume_v2"] = True
         if self.current_key in self._track_by_key:
             self.state["last_track"] = self._track_by_key[self.current_key].path
@@ -2091,8 +2282,29 @@ def _selftest(out_path):
         gui_win._navigate(("settings", None))
         gui_win._navigate(("library", None))
         app.processEvents()
+
+        # background photo (JPEG plugin), opacity controls and play-count sorting
+        bg_file = os.path.join(gui_dir, "selftest_bg.jpg")
+        test_img = QImage(96, 64, QImage.Format.Format_RGB32)
+        test_img.fill(QColor(40, 90, 140))
+        img_written = bool(test_img.save(bg_file, "JPG"))
+        bg_name = gui_store.import_background(bg_file) if img_written else ""
+        bg_ok = bool(bg_name and backdrop.set_photo(gui_store.background_path(bg_name))
+                     and backdrop.has_photo())
+        if bg_ok:
+            gui_win.bg_photo = bg_name
+            gui_win.set_bg_opacity(0.6)
+            gui_win.set_surface_opacity(0.75)
+            gui_win.set_theme_name("light")
+            gui_win.set_theme_name("dark")
+        gui_win.set_sort_mode("plays_desc")
+        gui_win.set_sort_mode("plays_asc")
+        sort_ok = gui_win.sort_mode == "plays_asc"
+        app.processEvents()
+        res["bg_photo_ok"] = bg_ok
+        res["plays_sort_ok"] = sort_ok
         gui_ok = (gui_win._tray is not None and gui_win._tray_menu is not None
-                  and gui_win.isVisible())
+                  and gui_win.isVisible() and bg_ok and sort_ok)
         gui_win._quitting = True
         gui_win.close()
         app.processEvents()

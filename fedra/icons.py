@@ -170,6 +170,13 @@ def paint_icon(p, name, rect, color, weight=1.8):
         path([("M", 9.2, 5.6), ("L", 15.4, 12.0), ("L", 9.2, 18.4)])
     elif name == "plus":
         lines(((12.0, 5.2), (12.0, 18.8)), ((5.2, 12.0), (18.8, 12.0)))
+    elif name == "image":
+        p.setPen(pen)
+        p.setBrush(Qt.NoBrush)
+        p.drawRoundedRect(QRectF(3.6, 4.8, 16.8, 14.4), 3.2, 3.2)
+        p.drawEllipse(QPointF(8.6, 9.6), 1.7, 1.7)
+        path([("M", 4.8, 17.2), ("L", 9.6, 12.8), ("L", 13.2, 15.6),
+              ("L", 15.8, 13.2), ("L", 19.6, 16.8)])
     elif name == "folder":
         path([("M", 3.2, 7.6), ("C", 3.2, 6.5, 4.1, 5.6, 5.2, 5.6), ("L", 8.6, 5.6),
               ("L", 10.8, 7.8), ("L", 18.8, 7.8),

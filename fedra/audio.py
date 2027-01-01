@@ -11,6 +11,7 @@ to the tray, resizing, opening dialogs - never interrupt playback.
 """
 
 import math
+import sys
 import time
 
 import numpy as np
@@ -46,6 +47,60 @@ _EQ_TAPS = 4097
 FILTER_DELAY_MS = 46.0  # group delay of the FIR at 44.1 kHz
 _EQ_WINDOW = np.blackman(_EQ_TAPS)
 _POS_TICK_S = 0.045  # how often the audio thread refreshes the cached position
+_SINK_BUFFER_S = 0.45  # deeper jitter buffer so UI bursts never starve the sink
+_MAX_QUEUE_S = 1.20
+_FEED_INTERVAL_MS = 8
+
+
+def _raise_current_thread_priority():
+    """Boost the calling (audio) thread on Windows; returns an MMCSS handle or None."""
+    if sys.platform != "win32":
+        return None
+    handle = None
+    try:
+        import ctypes
+        from ctypes import wintypes
+        k32 = ctypes.windll.kernel32
+        k32.GetCurrentThread.restype = wintypes.HANDLE
+        k32.SetThreadPriority.argtypes = [wintypes.HANDLE, ctypes.c_int]
+        k32.SetThreadPriority.restype = wintypes.BOOL
+        # THREAD_PRIORITY_HIGHEST = 2
+        k32.SetThreadPriority(k32.GetCurrentThread(), 2)
+    except Exception:
+        pass
+    try:
+        import ctypes
+        from ctypes import wintypes
+        avrt = ctypes.windll.avrt
+        avrt.AvSetMmThreadCharacteristicsW.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(wintypes.DWORD)]
+        avrt.AvSetMmThreadCharacteristicsW.restype = wintypes.HANDLE
+        task_index = wintypes.DWORD(0)
+        mm = avrt.AvSetMmThreadCharacteristicsW("Pro Audio", ctypes.byref(task_index))
+        if mm:
+            handle = mm
+            try:
+                avrt.AvSetMmThreadPriority.argtypes = [wintypes.HANDLE, ctypes.c_int]
+                avrt.AvSetMmThreadPriority.restype = ctypes.c_long
+                avrt.AvSetMmThreadPriority(mm, 2)  # AVRT_PRIORITY_HIGH
+            except Exception:
+                pass
+    except Exception:
+        handle = None
+    return handle
+
+
+def _restore_current_thread_priority(handle):
+    if not handle or sys.platform != "win32":
+        return
+    try:
+        import ctypes
+        from ctypes import wintypes
+        avrt = ctypes.windll.avrt
+        avrt.AvRevertMmThreadCharacteristics.argtypes = [wintypes.HANDLE]
+        avrt.AvRevertMmThreadCharacteristics.restype = wintypes.BOOL
+        avrt.AvRevertMmThreadCharacteristics(handle)
+    except Exception:
+        pass
 
 _SF_ENUM = {
     "Int16": QAudioFormat.SampleFormat.Int16,
@@ -223,6 +278,8 @@ class _AudioCore(QObject):
         self._snapshot_ms = 0.0
         self._active = False
         self._last_tick = 0.0
+        self._mmcss_handle = None
+        self.priority_boosted = False
 
     # ---- lifecycle (audio thread) --------------------------------------
     @Slot()
@@ -230,6 +287,11 @@ class _AudioCore(QObject):
         if self._started:
             return
         self._started = True
+        try:
+            self._mmcss_handle = _raise_current_thread_priority()
+            self.priority_boosted = True
+        except Exception:
+            self._mmcss_handle = None
         try:
             self.player = QMediaPlayer()
             self._bufout = QAudioBufferOutput()
@@ -241,7 +303,8 @@ class _AudioCore(QObject):
             self.player.mediaStatusChanged.connect(self._relay_status)
             self.player.errorOccurred.connect(self._relay_error)
             self._timer = QTimer(self)
-            self._timer.setInterval(8)
+            self._timer.setTimerType(Qt.TimerType.PreciseTimer)
+            self._timer.setInterval(_FEED_INTERVAL_MS)
             self._timer.timeout.connect(self._feed)
             self._timer.start()
         except Exception:
@@ -288,6 +351,12 @@ class _AudioCore(QObject):
         self._snapshot_ms = 0.0
         self._active = False
         self._started = False
+        try:
+            _restore_current_thread_priority(self._mmcss_handle)
+        except Exception:
+            pass
+        self._mmcss_handle = None
+        self.priority_boosted = False
 
     # ---- command slots (audio thread) ----------------------------------
     @Slot(object)
@@ -484,7 +553,7 @@ class _AudioCore(QObject):
         qfmt.setSampleFormat(_SF_ENUM[out_sf])
         try:
             sink = QAudioSink(dev, qfmt, self)
-            frames = max(2048, int(out_sr * 0.30))
+            frames = max(2048, int(out_sr * _SINK_BUFFER_S))
             sink.setBufferSize(frames * self._out_block)
             self._sink = sink
             self._io = sink.start()
@@ -543,7 +612,7 @@ class _AudioCore(QObject):
             out = self._convert_out(out)
             if out.shape[0]:
                 self._queue.extend(_encode(out, self._out_sf_name))
-                max_bytes = int(self._out_bytes_per_sec * 0.9)
+                max_bytes = int(self._out_bytes_per_sec * _MAX_QUEUE_S)
                 if len(self._queue) > max_bytes:
                     drop = len(self._queue) - max_bytes
                     drop -= drop % self._out_block
@@ -753,6 +822,12 @@ class AudioEngine(QObject):
 
     def __init__(self, parent=None):
         super().__init__(parent)
+        # Let the audio/Qt worker threads take the GIL quickly during heavy UI work.
+        try:
+            if sys.getswitchinterval() > 0.0005:
+                sys.setswitchinterval(0.0005)
+        except Exception:
+            pass
         self._core = _AudioCore()
         self._thread = QThread(self)
         self._thread.setObjectName("LumenAudio")

@@ -1,16 +1,18 @@
 """Fedra Music color palette and typography.
 
-Default dark theme uses matte obsidian surfaces with electric violet accents.
-An optional clean light theme is also available from Settings.
+The default look is monochrome (black & white): graphite glass surfaces on
+dark mode and clean white glass on light mode. Colored accents remain available
+from Settings as an optional touch.
 """
 
 from dataclasses import dataclass, replace
 
 from PySide6.QtGui import QColor, QFont, QFontDatabase
 
-DEFAULT_ACCENT = "#8E72F2"
+DEFAULT_ACCENT = "#F2F2F3"
 
 ACCENT_PRESETS = [
+    ("Preto e branco", DEFAULT_ACCENT),
     ("Violeta", "#8E72F2"),
     ("Lavanda", "#B197FC"),
     ("Azul", "#5B9DF8"),
@@ -39,6 +41,20 @@ def mix(a, b, k):
 def luminance(color):
     qc = QColor(color)
     return 0.2126 * qc.redF() + 0.7152 * qc.greenF() + 0.0722 * qc.blueF()
+
+
+def color_alpha(color, alpha):
+    out = QColor(color)
+    out.setAlpha(max(0, min(255, int(round(alpha)))))
+    return out
+
+
+def is_neutral_accent(value):
+    """True for grayscale accents (the default black & white identity)."""
+    qc = QColor(normalize_accent(value))
+    if not qc.isValid():
+        return True
+    return (max(qc.red(), qc.green(), qc.blue()) - min(qc.red(), qc.green(), qc.blue())) <= 20
 
 
 def normalize_accent(value):
@@ -81,67 +97,79 @@ class Theme:
 DARK = Theme(
     name="dark",
     dark=True,
-    window_bg=c(12, 11, 16),
-    surface=c(21, 20, 27),
-    surface_alt=c(27, 25, 34),
-    surface_hover=c(33, 31, 42),
-    surface_active=c(42, 39, 54),
-    bar_bg=c(14, 13, 19),
-    input_bg=c(27, 26, 34),
-    border=c(40, 38, 50),
-    border_strong=c(58, 55, 72),
-    text=c(242, 241, 247),
-    text2=c(176, 172, 189),
-    text3=c(116, 112, 132),
+    window_bg=c(9, 9, 11),
+    surface=c(20, 20, 22),
+    surface_alt=c(27, 27, 30),
+    surface_hover=c(34, 34, 37),
+    surface_active=c(43, 43, 47),
+    bar_bg=c(12, 12, 14),
+    input_bg=c(28, 28, 31),
+    border=c(42, 42, 46),
+    border_strong=c(64, 64, 69),
+    text=c(245, 245, 246),
+    text2=c(182, 182, 187),
+    text3=c(124, 124, 131),
     accent=QColor(DEFAULT_ACCENT),
-    accent_hi=c(174, 152, 252),
-    accent_soft=c(142, 114, 242, 42),
-    on_accent=c(255, 255, 255),
-    play_bg=c(244, 243, 248),
-    play_fg=c(18, 16, 24),
-    track_idle=c(46, 44, 58),
-    menu_bg="#1B1923",
-    scroll_thumb=c(64, 60, 78),
-    scroll_hover=c(96, 90, 118),
-    danger=c(239, 98, 115),
+    accent_hi=c(255, 255, 255),
+    accent_soft=c(255, 255, 255, 36),
+    on_accent=c(17, 17, 19),
+    play_bg=c(245, 245, 246),
+    play_fg=c(17, 17, 19),
+    track_idle=c(48, 48, 52),
+    menu_bg="#19191C",
+    scroll_thumb=c(70, 70, 76),
+    scroll_hover=c(104, 104, 112),
+    danger=c(240, 100, 104),
 )
 
 LIGHT = Theme(
     name="light",
     dark=False,
-    window_bg=c(243, 242, 247),
+    window_bg=c(244, 244, 245),
     surface=c(255, 255, 255),
-    surface_alt=c(245, 244, 250),
-    surface_hover=c(236, 234, 245),
-    surface_active=c(227, 223, 242),
-    bar_bg=c(250, 249, 253),
-    input_bg=c(238, 236, 244),
-    border=c(220, 217, 230),
-    border_strong=c(195, 190, 210),
-    text=c(24, 22, 32),
-    text2=c(84, 79, 102),
-    text3=c(132, 127, 150),
-    accent=c(109, 74, 226),
-    accent_hi=c(136, 104, 240),
-    accent_soft=c(109, 74, 226, 28),
+    surface_alt=c(246, 246, 247),
+    surface_hover=c(237, 237, 239),
+    surface_active=c(226, 226, 229),
+    bar_bg=c(250, 250, 250),
+    input_bg=c(240, 240, 242),
+    border=c(223, 223, 226),
+    border_strong=c(198, 198, 202),
+    text=c(20, 20, 22),
+    text2=c(86, 86, 92),
+    text3=c(134, 134, 141),
+    accent=QColor(DEFAULT_ACCENT),
+    accent_hi=c(48, 48, 52),
+    accent_soft=c(0, 0, 0, 22),
     on_accent=c(255, 255, 255),
-    play_bg=c(22, 20, 30),
-    play_fg=c(248, 247, 252),
-    track_idle=c(212, 208, 224),
+    play_bg=c(22, 22, 24),
+    play_fg=c(250, 250, 250),
+    track_idle=c(216, 216, 219),
     menu_bg="#FFFFFF",
-    scroll_thumb=c(190, 185, 208),
-    scroll_hover=c(150, 142, 178),
-    danger=c(212, 54, 76),
+    scroll_thumb=c(196, 196, 200),
+    scroll_hover=c(152, 152, 158),
+    danger=c(208, 58, 62),
 )
 
 
 def _derive(base, accent_hex):
     acc = QColor(normalize_accent(accent_hex))
+    if is_neutral_accent(accent_hex):
+        if base.dark:
+            acc = QColor("#F2F2F3")
+            acc_hi = QColor("#FFFFFF")
+            acc_soft = QColor(255, 255, 255, 38)
+            on_acc = QColor(17, 17, 19)
+        else:
+            acc = QColor("#17171A")
+            acc_hi = QColor("#303034")
+            acc_soft = QColor(0, 0, 0, 24)
+            on_acc = QColor(255, 255, 255)
+        return replace(base, accent=acc, accent_hi=acc_hi, accent_soft=acc_soft, on_accent=on_acc)
     if not base.dark and luminance(acc) > 0.62:
-        acc = mix(acc, QColor(36, 28, 70), 0.34)
+        acc = mix(acc, QColor(22, 22, 26), 0.34)
     acc_hi = mix(acc, QColor(255, 255, 255), 0.24 if base.dark else 0.12)
     acc_soft = QColor(acc.red(), acc.green(), acc.blue(), 44 if base.dark else 28)
-    on_acc = QColor(18, 16, 24) if luminance(acc) > 0.66 else QColor(255, 255, 255)
+    on_acc = QColor(18, 18, 20) if luminance(acc) > 0.66 else QColor(255, 255, 255)
     return replace(base, accent=acc, accent_hi=acc_hi, accent_soft=acc_soft, on_accent=on_acc)
 
 
