@@ -7,19 +7,21 @@ Player de música offline para Windows, escrito em Rust (v3, visual renovado). E
 - Reprodução local de MP3, FLAC, WAV, M4A/AAC, OGG Vorbis, AIFF/AIF (decodificação via Symphonia, saída via cpal/WASAPI)
 - Fila de áudio com buffer amplo (1,2 s) e thread de áudio em prioridade Pro Audio
 - Equalizador de 5 bandas (60 Hz, 230 Hz, 910 Hz, 3,6 kHz, 14 kHz) com 9 presets e modo personalizado, em pop-up flutuante
-- Palco central com capa circular, spectrum reativo em ondas ao redor do disco (analisador FFT + forma de onda do áudio ao vivo: graves, médios e agudos movem os anéis; cores extraídas da capa da música, com a cor de destaque como reserva) e halo que respira enquanto toca
+- Palco central com capa quadrada recortada em círculo e spectrum líquido em ondas preenchidas ao redor do disco: o corpo segue as 48 bandas de frequência e a forma de onda ao vivo dá o relevo; a onda cresce e encolhe com o som real e se recolhe até o disco no silêncio ou ao pausar. A cor vem da capa (aprofundada com contorno escuro no tema claro) e o halo respira enquanto toca
 - Ícone próprio (bruxa de chapéu com fone e onda de áudio) embutido no executável, na janela, na bandeja e usado como capa padrão
-- Letras `.lrc` sincronizadas na mesma pasta da música (clique na linha para pular), com linha ativa destacada e fade inferior
+- Letras `.lrc` sincronizadas na mesma pasta da música (clique na linha para pular), com linha ativa destacada e fade inferior; em janelas estreitas (abaixo de 1160 px) a letra vira uma tira no rodapé que abre em painel flutuante ao ser clicada
+- Painel de atalhos de teclado (botão `?` na barra superior, tecla `?` ou `F1`), com todos os atalhos em duas colunas
+- Reduzir animações em Configurações > Aparência: Automático (segue a preferência do Windows, verificada a cada 2 s), Ligado ou Desligado, persistido no estado
 - Biblioteca com capas dos arquivos, miniaturas assíncronas e capa padrão embutida
 - Playlists (criar, renomear, excluir, adicionar pela música), Favoritas e Tocadas recentemente
 - Ordenação por ordem adicionada, título, artista, álbum, duração e mais/menos tocadas
 - Busca por título, artista, álbum ou nome do arquivo
 - Foto de fundo com opacidades ajustáveis da foto e dos painéis (liquid glass)
-- Temas escuro, claro e automático (acompanha o tema do Windows em tempo real), com miniaturas no seletor e 9 presets de cor de destaque + cor personalizada
+- Temas escuro, claro e automático (acompanha o tema do Windows em tempo real), com miniaturas no seletor, 9 presets de cor de destaque + cor personalizada e textos secundários com contraste AA
 - Configurações e Equalizador como pop-ups flutuantes sobre o player (fecham com Esc ou clique fora)
 - Escala da lista (85% a 160%) e largura da coluna da biblioteca ajustáveis por arraste, menu rápido ou Configurações
 - Modo focado (esconde a barra lateral para destacar capa e letras)
-- Bandeja do sistema (mostrar, tocar/pausar, anterior, próxima, sair) e fechar para a bandeja
+- Bandeja do sistema (mostrar, tocar/pausar, anterior, próxima, sair): fechar ou minimizar manda para a bandeja e clicar no ícone restaura a janela na posição e no tamanho normais
 - Arrastar e soltar arquivos ou pastas na janela
 - Persistência em `%APPDATA%\FedraMusic\state.json`, com migração automática de `%APPDATA%\Lumen\state.json`
 
@@ -29,7 +31,8 @@ Player de música offline para Windows, escrito em Rust (v3, visual renovado). E
 - `Ctrl+F`: focar a busca
 - `Ctrl+O`: adicionar músicas
 - `Ctrl+Shift+O`: adicionar pasta
-- `Esc`: fechar menus, equalizador rápido, diálogos ou desfocar a busca
+- `Esc`: fechar menus, atalhos, equalizador rápido, diálogos ou desfocar a busca
+- `?` ou `F1`: abrir / fechar o painel de atalhos
 - `S`: modo aleatório
 - `M`: silenciar / ativar som
 - `E`: equalizador rápido
@@ -54,8 +57,8 @@ O executável fica em `target\release\FedraMusic.exe`. O `build.rs` embute o íc
 - `src/bin/fedra_harness.rs`: driver de testes in-process (feature opcional `harness`)
 - `src/ui/`: interface desenhada com egui (`topbar`, `sidebar`, `center`, `settings`, `lyrics`, `dock`, `overlays`)
 - `src/audio.rs`: motor de áudio (Symphonia + cpal), reamostragem, EQ biquad, limitador e amostragem para o spectrum
-- `src/spectrum.rs`: analisador em tempo real (FFT de 2048 pontos, 48 bandas log, envelopes de graves/médios/agudos e forma de onda)
-- `src/ui/waves.rs`: pintura do halo e das ondas reativas ao redor da capa
+- `src/spectrum.rs`: analisador em tempo real (FFT de 2048 pontos, 48 bandas log, envelopes de graves/médios/agudos e forma de onda com ganho fixo e decaimento no silêncio)
+- `src/ui/waves.rs`: pintura do halo e do spectrum líquido (bandas + forma de onda) ao redor da capa, com cor da capa ajustada para o tema claro
 - `src/library.rs`: leitura de tags/capas, extração de paleta da capa, cache de miniaturas, letras `.lrc`, store e migração
 - `build.rs`: recurso de ícone e versão do executável (windres)
 - `src/backdrop.rs`: foto de fundo, vidro fosco e gradientes

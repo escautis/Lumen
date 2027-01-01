@@ -63,6 +63,25 @@ impl Rgba {
     pub fn luma(self) -> f32 {
         (0.2126 * self.r as f32 + 0.7152 * self.g as f32 + 0.0722 * self.b as f32) / 255.0
     }
+    /// WCAG relative luminance (sRGB linearised, 0 = black, 1 = white).
+    pub fn rel_luminance(self) -> f32 {
+        fn lin(c: u8) -> f32 {
+            let v = c as f32 / 255.0;
+            if v <= 0.04045 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        }
+        0.2126 * lin(self.r) + 0.7152 * lin(self.g) + 0.0722 * lin(self.b)
+    }
+    /// WCAG contrast ratio between two opaque colours (1..21).
+    pub fn contrast_ratio(self, other: Rgba) -> f32 {
+        let a = self.rel_luminance();
+        let b = other.rel_luminance();
+        let (hi, lo) = if a >= b { (a, b) } else { (b, a) };
+        (hi + 0.05) / (lo + 0.05)
+    }
     pub fn parse(s: &str) -> Option<Rgba> {
         let h = s.trim().trim_start_matches('#');
         if h.len() != 6 || !h.chars().all(|c| c.is_ascii_hexdigit()) {
@@ -155,7 +174,8 @@ fn dark_base() -> Theme {
         text: Rgba::rgb(245, 244, 246),
         text2: Rgba::rgb(199, 198, 204),
         text3: Rgba::rgb(146, 145, 152),
-        text_dim: Rgba::rgb(119, 118, 126),
+        // >= 4.5:1 against surface and surface_alt (small captions/timestamps)
+        text_dim: Rgba::rgb(133, 132, 140),
         accent: Rgba::parse(DEFAULT_ACCENT).unwrap(),
         accent_strong: Rgba::parse(ACCENT_STRONG).unwrap(),
         accent_hi: Rgba::parse("#C4B5FD").unwrap(),
@@ -185,8 +205,9 @@ fn light_base() -> Theme {
         border_strong: Rgba::rgb(198, 198, 204),
         text: Rgba::rgb(22, 22, 26),
         text2: Rgba::rgb(70, 70, 78),
-        text3: Rgba::rgb(112, 112, 120),
-        text_dim: Rgba::rgb(150, 150, 158),
+        // darker secondary tokens so small text keeps >= 4.5:1 on the light glass
+        text3: Rgba::rgb(88, 88, 96),
+        text_dim: Rgba::rgb(108, 108, 116),
         accent: Rgba::parse(DEFAULT_ACCENT).unwrap(),
         accent_strong: Rgba::parse("#8B6CE8").unwrap(),
         accent_hi: Rgba::parse("#7C5CE0").unwrap(),
@@ -243,4 +264,37 @@ pub fn derive(dark: bool, accent_hex: &str) -> Theme {
     base.accent_soft = accent_soft;
     base.on_accent = on_acc;
     base
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn text_tokens_meet_aa_contrast() {
+        let dark = derive(true, DEFAULT_ACCENT);
+        let light = derive(false, DEFAULT_ACCENT);
+        for (name, theme) in [("dark", &dark), ("light", &light)] {
+            for bg in [theme.surface, theme.surface_alt, theme.window_bg] {
+                for (tok, col) in [
+                    ("text", theme.text),
+                    ("text2", theme.text2),
+                    ("text3", theme.text3),
+                    ("text_dim", theme.text_dim),
+                ] {
+                    let ratio = col.contrast_ratio(bg);
+                    assert!(ratio >= 4.5, "{name} {tok} on bg {:?}: {ratio:.2}", bg);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn contrast_is_symmetric_and_bounded() {
+        let white = Rgba::rgb(255, 255, 255);
+        let black = Rgba::rgb(0, 0, 0);
+        assert!((white.contrast_ratio(black) - 21.0).abs() < 0.01);
+        assert!((black.contrast_ratio(white) - 21.0).abs() < 0.01);
+        assert!((white.contrast_ratio(white) - 1.0).abs() < 0.001);
+    }
 }

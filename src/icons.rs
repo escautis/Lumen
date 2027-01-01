@@ -42,6 +42,14 @@ fn icon_def(name: &str) -> Option<IconDef> {
             fill: false,
         },
         "search" => IconDef { paths: &["M4 10.8a6.8 6.8 0 1 0 13.6 0a6.8 6.8 0 1 0-13.6 0", "m16 16 4.5 4.5"], fill: false },
+        "help" => IconDef {
+            paths: &[
+                "M12 3a9 9 0 1 0 0 18a9 9 0 1 0 0-18",
+                "M9.1 9a3 3 0 0 1 5.8 1c0 2-2.9 2.3-2.9 4",
+                "M12 17h.01",
+            ],
+            fill: false,
+        },
         "back" => IconDef { paths: &["m15 18-6-6 6-6"], fill: false },
         "fwd" => IconDef { paths: &["m9 18 6-6-6-6"], fill: false },
         "close" => IconDef { paths: &["m18 6-12 12M6 6l12 12"], fill: false },

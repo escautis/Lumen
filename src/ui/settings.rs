@@ -66,7 +66,7 @@ fn heights(cw: f32, p: &egui::Painter, about_h: f32) -> [f32; 5] {
     let accent_h = if inline { SW } else { ROW + 8.0 + SW };
     let (_, _, card_h) = theme_metrics(inner_w);
     let h_themes = CARD_PAD + TITLE_H + GAP + card_h + CARD_PAD;
-    let h_ap = CARD_PAD + TITLE_H + GAP + accent_h + GAP + 1.0 + GAP + 34.0 + 10.0 + (ROW + 4.0 + SLH) + 10.0 + (ROW + 4.0 + SLH) + CARD_PAD;
+    let h_ap = CARD_PAD + TITLE_H + GAP + accent_h + GAP + 1.0 + GAP + 34.0 + 10.0 + (ROW + 4.0 + SLH) + 10.0 + (ROW + 4.0 + SLH) + 12.0 + 28.0 + 6.0 + 20.0 + CARD_PAD;
     let h_lib = CARD_PAD + TITLE_H + GAP + (ROW + 4.0 + SLH) + 10.0 + (ROW + 4.0 + SLH) + 14.0 + 32.0 + CARD_PAD;
     let h_eq = CARD_PAD + 26.0 + GAP + crate::ui::dock::EQ_BANK_H + CARD_PAD;
     let h_about = CARD_PAD + TITLE_H + GAP + SEG_H + GAP + about_h + CARD_PAD;
@@ -233,6 +233,13 @@ impl App {
         let off = crate::ui::wheel_scroll(ui.ctx(), view, sid, max_scroll, 1.0);
         let clip = p.with_clip_rect(view.intersect(ui.clip_rect()));
         let in_view = |r: Rect| view.intersects(r);
+        // Interactive widgets (buttons, sliders, switches, segmented controls)
+        // paint through `ui`, so clip the whole scrolled area to the panel
+        // viewport while drawing it; otherwise rows scrolled out of view leak
+        // over the header and the bottom edge.
+        let prev_clip = ui.clip_rect();
+        let scroll_clip = view.intersect(prev_clip);
+        ui.set_clip_rect(scroll_clip);
 
         let mut y = view.top() + 4.0 - off;
         let card = |y: f32, hh: f32| Rect::from_min_size(Pos2::new(view.left(), y), egui::vec2(cw, hh));
@@ -475,6 +482,52 @@ impl App {
             if let Some(v) = slider_h(ui, "set_surface_opacity", sr, self.surface_opacity, &t, true, true) {
                 self.set_surface_opacity(v);
             }
+            yy += ROW + 4.0 + SLH + 12.0;
+
+            // reduce motion: switch (automatic follows the Windows setting)
+            let reduce = self.reduce_motion_active();
+            let sw_cy = yy + 14.0;
+            draw_text(&clip, Pos2::new(x, sw_cy), Align2::LEFT_CENTER, "Reduzir animações", 12.5, freg(), t.text2.c());
+            let track = Rect::from_min_size(Pos2::new(c.right() - CARD_PAD - 40.0, sw_cy - 11.0), egui::vec2(40.0, 22.0));
+            let hit = Rect::from_min_max(Pos2::new(track.left() - 6.0, track.top() - 5.0), Pos2::new(track.right() + 6.0, track.bottom() + 5.0));
+            let resp = ui.interact(hit, Id::new("set_reduce_motion"), Sense::click());
+            let track_col = if reduce { t.accent } else { t.input_bg };
+            clip.rect_filled(track, CornerRadius::same(11), track_col.c());
+            clip.rect_stroke(
+                track.shrink(0.5),
+                CornerRadius::same(11),
+                Stroke::new(1.0, if reduce { track_col } else { t.border_strong }.c()),
+                StrokeKind::Inside,
+            );
+            let knob_x = if reduce { track.right() - 11.0 } else { track.left() + 11.0 };
+            clip.circle_filled(Pos2::new(knob_x, sw_cy), 8.0, if reduce { t.on_accent } else { t.text2 }.c());
+            let clicked = resp.clicked() && view.contains(Pos2::new(x, sw_cy));
+            if resp.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                resp.on_hover_text("Segue o Windows quando definido automaticamente");
+            }
+            if clicked {
+                self.set_reduce_motion(Some(!reduce));
+            }
+            yy += 28.0 + 6.0;
+            let win_txt = match self.windows_animations {
+                Some(true) => "Windows: animações ligadas",
+                Some(false) => "Windows: animações reduzidas",
+                None => "Preferência do Windows indisponível",
+            };
+            let mode_txt = if self.reduce_motion.is_some() { "Definido manualmente" } else { "Automático" };
+            let status = format!("{mode_txt} · {win_txt}");
+            let show_reset = self.reduce_motion.is_some();
+            let reset_w = 156.0f32;
+            let status_w = (inner_w - if show_reset { reset_w + 8.0 } else { 0.0 }).max(40.0);
+            let status_el = elide(&clip, &status, 11.0, freg(), status_w);
+            draw_text(&clip, Pos2::new(x, yy + 10.0), Align2::LEFT_CENTER, &status_el, 11.0, freg(), t.text3.c());
+            if show_reset {
+                let rb = Rect::from_min_size(Pos2::new(c.right() - CARD_PAD - reset_w, yy), egui::vec2(reset_w, 22.0));
+                if pill_button(ui, "set_reduce_motion_auto", rb, "Seguir o Windows", None, PillStyle::Normal, true, &t) {
+                    self.set_reduce_motion(None);
+                }
+            }
         }
 
         // ================================================== 3. Biblioteca e escala
@@ -550,6 +603,10 @@ impl App {
             yy += SEG_H + GAP;
             clip.galley(Pos2::new(x, yy), about_job.clone(), t.text3.c());
         }
+
+        // Restore the popup clip so the scrollbar and header close button can
+        // use the full panel area again.
+        ui.set_clip_rect(prev_clip);
 
         // scrollbar (above the fade of content, inside view)
         crate::ui::paint_scrollbar(&p, view, off, view.height(), total_h, &t, ui.rect_contains_pointer(view));

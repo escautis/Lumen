@@ -53,6 +53,222 @@ fn query_system_dark() -> Option<bool> {
     }
 }
 
+/// Windows "Show animations in Windows" preference (Settings > Accessibility >
+/// Visual effects). `Some(true)` = animations enabled, `Some(false)` = reduce
+/// motion requested by the OS, `None` = could not be read.
+#[cfg(windows)]
+fn query_windows_animations() -> Option<bool> {
+    #[link(name = "user32")]
+    extern "system" {
+        fn SystemParametersInfoW(action: u32, param: u32, data: *mut core::ffi::c_void, win_ini: u32) -> i32;
+    }
+    const SPI_GETCLIENTAREAANIMATION: u32 = 0x1042;
+    let mut enabled: i32 = 1;
+    let ok = unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            &mut enabled as *mut i32 as *mut core::ffi::c_void,
+            0,
+        )
+    };
+    if ok != 0 {
+        Some(enabled != 0)
+    } else {
+        None
+    }
+}
+
+#[cfg(not(windows))]
+fn query_windows_animations() -> Option<bool> {
+    None
+}
+
+/// Win32 WINDOWPLACEMENT (POINT pairs flattened, RECT flattened).
+#[cfg(windows)]
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct WinPlacement {
+    length: u32,
+    flags: u32,
+    show_cmd: u32,
+    pt_min_x: i32,
+    pt_min_y: i32,
+    pt_max_x: i32,
+    pt_max_y: i32,
+    rc_left: i32,
+    rc_top: i32,
+    rc_right: i32,
+    rc_bottom: i32,
+}
+
+#[cfg(windows)]
+impl WinPlacement {
+    fn blank() -> Self {
+        Self {
+            length: std::mem::size_of::<WinPlacement>() as u32,
+            flags: 0,
+            show_cmd: 0,
+            pt_min_x: 0,
+            pt_min_y: 0,
+            pt_max_x: 0,
+            pt_max_y: 0,
+            rc_left: 0,
+            rc_top: 0,
+            rc_right: 0,
+            rc_bottom: 0,
+        }
+    }
+}
+
+#[cfg(windows)]
+static SAVED_PLACEMENT: std::sync::Mutex<Option<WinPlacement>> = std::sync::Mutex::new(None);
+#[cfg(windows)]
+static SAVED_MAXIMIZED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Locate the eframe main window (the one caption window owned by this process
+/// whose title contains the app name).
+#[cfg(windows)]
+fn main_window_hwnd() -> isize {
+    use std::sync::atomic::{AtomicIsize, Ordering};
+    static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn EnumWindows(cb: unsafe extern "system" fn(isize, isize) -> i32, lparam: isize) -> i32;
+        fn GetWindowThreadProcessId(hwnd: isize, pid: *mut u32) -> u32;
+        fn GetWindowLongPtrW(hwnd: isize, index: i32) -> isize;
+        fn GetClassNameW(hwnd: isize, buf: *mut u16, len: i32) -> i32;
+        fn GetWindowTextW(hwnd: isize, buf: *mut u16, len: i32) -> i32;
+        fn IsWindow(hwnd: isize) -> i32;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcessId() -> u32;
+    }
+    const GWL_STYLE: i32 = -16;
+    const WS_CAPTION: isize = 0x00C0_0000;
+
+    unsafe extern "system" fn find(hwnd: isize, lparam: isize) -> i32 {
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid != GetCurrentProcessId() {
+            return 1;
+        }
+        if GetWindowLongPtrW(hwnd, GWL_STYLE) & WS_CAPTION != WS_CAPTION {
+            return 1;
+        }
+        let mut cls = [0u16; 64];
+        let n = GetClassNameW(hwnd, cls.as_mut_ptr(), cls.len() as i32).max(0) as usize;
+        if String::from_utf16_lossy(&cls[..n.min(cls.len())]).starts_with("tray_icon_app") {
+            return 1;
+        }
+        let mut title = [0u16; 160];
+        let n = GetWindowTextW(hwnd, title.as_mut_ptr(), title.len() as i32).max(0) as usize;
+        if n == 0 {
+            return 1;
+        }
+        if !String::from_utf16_lossy(&title[..n.min(title.len())]).contains(APP_NAME) {
+            return 1;
+        }
+        *(lparam as *mut isize) = hwnd;
+        0
+    }
+
+    let mut hwnd = MAIN_HWND.load(Ordering::Relaxed);
+    if hwnd == 0 || unsafe { IsWindow(hwnd) } == 0 {
+        let mut found: isize = 0;
+        unsafe {
+            EnumWindows(find, &mut found as *mut isize as isize);
+        }
+        hwnd = found;
+        MAIN_HWND.store(hwnd, Ordering::Relaxed);
+    }
+    hwnd
+}
+
+/// Remember the normal (restored) placement while the window still has one.
+/// Hiding an iconic window makes Windows overwrite its normal rect with the
+/// off-screen (-32000) iconic coordinates, so the tray restore needs this.
+#[cfg(windows)]
+fn remember_main_placement() {
+    use std::sync::atomic::Ordering;
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetWindowPlacement(hwnd: isize, wp: *mut WinPlacement) -> i32;
+    }
+    let hwnd = main_window_hwnd();
+    if hwnd == 0 {
+        return;
+    }
+    let mut wp = WinPlacement::blank();
+    let ok = unsafe { GetWindowPlacement(hwnd, &mut wp) };
+    if ok == 0 {
+        return;
+    }
+    if wp.rc_right - wp.rc_left >= 200 && wp.rc_left > -10_000 && wp.rc_bottom - wp.rc_top >= 200 {
+        // WPF_RESTORETOMAXIMIZED: the window was maximized before minimizing.
+        SAVED_MAXIMIZED.store(wp.flags & 0x0000_0002 != 0, Ordering::Relaxed);
+        if let Ok(mut slot) = SAVED_PLACEMENT.lock() {
+            *slot = Some(wp);
+        }
+    }
+}
+
+/// Bring the main Fedra window back to the screen before asking egui for a
+/// repaint. A hidden winit window gets no WM_PAINT, so `request_repaint()`
+/// alone would never run another frame: the tray callbacks use this to wake
+/// the event loop when the window was hidden/minimized to the tray.
+#[cfg(windows)]
+fn reveal_main_window() {
+    use std::sync::atomic::Ordering;
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetWindowPlacement(hwnd: isize, wp: *mut WinPlacement) -> i32;
+        fn SetWindowPlacement(hwnd: isize, wp: *const WinPlacement) -> i32;
+        fn IsWindowVisible(hwnd: isize) -> i32;
+        fn IsIconic(hwnd: isize) -> i32;
+        fn ShowWindow(hwnd: isize, cmd: i32) -> i32;
+    }
+    const SW_SHOWNORMAL: i32 = 1;
+    const SW_SHOWMAXIMIZED: i32 = 3;
+    const SW_RESTORE: i32 = 9;
+
+    let hwnd = main_window_hwnd();
+    if hwnd == 0 {
+        return;
+    }
+    let hidden_or_iconic = unsafe { IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 };
+    if !hidden_or_iconic {
+        return;
+    }
+    // If the OS window placement was clobbered to the iconic off-screen rect
+    // (hidden while minimized), put the remembered normal rect back first.
+    let mut wp = WinPlacement::blank();
+    let broken = unsafe { GetWindowPlacement(hwnd, &mut wp) } != 0
+        && (wp.rc_right - wp.rc_left < 200 || wp.rc_left <= -10_000 || wp.rc_top <= -10_000);
+    if broken {
+        let saved = SAVED_PLACEMENT.lock().ok().and_then(|g| *g);
+        if let Some(mut sp) = saved {
+            sp.show_cmd = if SAVED_MAXIMIZED.load(Ordering::Relaxed) { SW_SHOWMAXIMIZED } else { SW_SHOWNORMAL } as u32;
+            unsafe {
+                SetWindowPlacement(hwnd, &sp);
+                ShowWindow(hwnd, sp.show_cmd as i32);
+            }
+            return;
+        }
+    }
+    unsafe {
+        ShowWindow(hwnd, SW_RESTORE);
+    }
+}
+
+#[cfg(not(windows))]
+fn remember_main_placement() {}
+
+#[cfg(not(windows))]
+fn reveal_main_window() {}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum View {
     Library,
@@ -127,6 +343,11 @@ pub struct App {
     pub show_lyrics: bool,
     pub close_to_tray: bool,
     pub tray_hint_shown: bool,
+    /// Explicit "Reduzir animações" choice; `None` follows the Windows setting.
+    pub reduce_motion: Option<bool>,
+    /// Cached Windows "show animations" preference (true = animations on).
+    pub windows_animations: Option<bool>,
+    pub anim_poll_at: Option<Instant>,
     pub shuffle_queue: Vec<String>,
     pub history: Vec<String>,
     pub lyrics: Option<Lyrics>,
@@ -145,6 +366,10 @@ pub struct App {
     // ui ephemeral
     pub search: String,
     pub settings_open: bool,
+    /// Transient: whether the floating lyrics panel is expanded on narrow windows.
+    pub lyrics_expanded: bool,
+    /// Transient: keyboard shortcuts overlay.
+    pub shortcuts_open: bool,
     pub eq_popup: bool,
     pub menu: Option<Menu>,
     pub modal: Option<Modal>,
@@ -160,6 +385,8 @@ pub struct App {
     pub last_lyric_line: usize,
     pub last_size: (f32, f32),
     pub hidden: bool,
+    /// Latches a minimize gesture already turned into "hide to tray".
+    pub was_minimized: bool,
     pub quitting: bool,
     pub toast: Option<(String, Instant)>,
     pub drag_hover: bool,
@@ -329,6 +556,8 @@ impl App {
         let show_lyrics = get_b(&state, "show_lyrics", true);
         let close_to_tray = get_b(&state, "close_to_tray", true);
         let tray_hint_shown = get_b(&state, "tray_hint_shown", false);
+        let reduce_motion = state.get("reduce_motion").and_then(|v| v.as_bool());
+        let windows_animations = query_windows_animations();
 
         let (tray_tx, tray_rx) = mpsc::channel::<TrayMsg>();
 
@@ -369,6 +598,9 @@ impl App {
             show_lyrics,
             close_to_tray,
             tray_hint_shown,
+            reduce_motion,
+            windows_animations,
+            anim_poll_at: None,
             shuffle_queue: Vec::new(),
             history: Vec::new(),
             lyrics: None,
@@ -384,6 +616,8 @@ impl App {
             tick_at: None,
             search: String::new(),
             settings_open: false,
+            lyrics_expanded: false,
+            shortcuts_open: false,
             eq_popup: false,
             menu: None,
             modal: None,
@@ -399,6 +633,7 @@ impl App {
             last_lyric_line: usize::MAX,
             last_size: (1320.0, 780.0),
             hidden: false,
+            was_minimized: false,
             quitting: false,
             toast: None,
             drag_hover: false,
@@ -414,7 +649,7 @@ impl App {
 
         app.queue = app.tracks.iter().map(|t| t.path.clone()).collect();
         if with_tray {
-            app.init_tray();
+            app.init_tray(ctx.clone());
         }
         app.tray_present = app.tray.is_some();
         app.restore_last_track(ctx);
@@ -422,17 +657,28 @@ impl App {
     }
 
     // ------------------------------------------------------------------ tray
-    fn init_tray(&mut self) {
+    fn init_tray(&mut self, ctx: Context) {
         use muda::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
         use tray_icon::{Icon, TrayIconBuilder, TrayIconEvent};
 
-        let icon = image::load_from_memory(include_bytes!("../assets/icon.ico"))
+        // Crisp 32px tray icon from the square brand PNG; fall back to the
+        // multi-size ICO when the PNG cannot be decoded.
+        let from_png = image::load_from_memory(include_bytes!("../assets/icon.png"))
             .ok()
             .map(|im| {
-                let img = image::imageops::resize(&im.to_rgba8(), 32, 32, image::imageops::FilterType::CatmullRom);
+                let img = image::imageops::resize(&im.to_rgba8(), 32, 32, image::imageops::FilterType::Lanczos3);
                 Icon::from_rgba(img.into_raw(), 32, 32)
             })
             .and_then(|r| r.ok());
+        let icon = from_png.or_else(|| {
+            image::load_from_memory(include_bytes!("../assets/icon.ico"))
+                .ok()
+                .map(|im| {
+                    let img = image::imageops::resize(&im.to_rgba8(), 32, 32, image::imageops::FilterType::CatmullRom);
+                    Icon::from_rgba(img.into_raw(), 32, 32)
+                })
+                .and_then(|r| r.ok())
+        });
 
         let menu = Menu::new();
         let show = MenuItem::with_id("show", "Mostrar Fedra Music", true, None::<muda::accelerator::Accelerator>);
@@ -449,8 +695,13 @@ impl App {
             return;
         }
 
+        // The tray callbacks run on the OS window thread, outside egui's event
+        // loop. Sending the message alone is not enough: when the main window
+        // is hidden the loop is asleep, so wake it up with a repaint request.
         let tx1 = self.tray_tx.clone();
         let tx2 = self.tray_tx.clone();
+        let ctx1 = ctx.clone();
+        let ctx2 = ctx.clone();
         MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
             let id = event.id().0.as_str();
             let msg = match id {
@@ -462,6 +713,10 @@ impl App {
                 _ => return,
             };
             let _ = tx1.send(msg);
+            // A hidden window does not paint, so show it first: the next frame
+            // then drains the tray message (restore, play/pause or quit).
+            reveal_main_window();
+            ctx1.request_repaint();
         }));
         TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| {
             if let TrayIconEvent::Click {
@@ -471,6 +726,8 @@ impl App {
             } = event
             {
                 let _ = tx2.send(TrayMsg::Show);
+                reveal_main_window();
+                ctx2.request_repaint();
             }
         }));
 
@@ -478,6 +735,9 @@ impl App {
         if let Some(ic) = icon {
             builder = builder.with_icon(ic);
         }
+        // Note: tray-icon returns Ok even when Shell_NotifyIcon(NIM_ADD) fails
+        // (e.g. Explorer not ready yet); `tray_present` still reflects that an
+        // icon object exists so close/minimize keep working with hidden window.
         match builder.build() {
             Ok(tray) => {
                 self.tray = Some(tray);
@@ -503,6 +763,7 @@ impl App {
         self.save();
         ctx.send_viewport_cmd(ViewportCommand::Visible(false));
         self.hidden = true;
+        ctx.request_repaint();
     }
 
     fn handle_tray_msg(&mut self, ctx: &Context, msg: TrayMsg) {
@@ -554,6 +815,14 @@ impl App {
         s["eq_gains"] = json!(self.eq_gains.iter().map(|g| *g as f64).collect::<Vec<_>>());
         s["close_to_tray"] = json!(self.close_to_tray);
         s["tray_hint_shown"] = json!(self.tray_hint_shown);
+        match self.reduce_motion {
+            Some(v) => s["reduce_motion"] = json!(v),
+            None => {
+                if let Some(o) = s.as_object_mut() {
+                    o.remove("reduce_motion");
+                }
+            }
+        }
         s["sort_mode"] = json!(self.sort_mode);
         s["list_scale"] = json!(self.list_scale);
         s["sidebar_width"] = json!(self.sidebar_width.round() as i64);
@@ -1230,6 +1499,7 @@ impl App {
     pub fn open_settings(&mut self) {
         self.settings_open = true;
         self.eq_popup = false;
+        self.shortcuts_open = false;
     }
 
     pub fn close_settings(&mut self) {
@@ -1248,8 +1518,26 @@ impl App {
 
     pub fn set_lyrics_visible(&mut self, visible: bool) {
         self.show_lyrics = visible;
+        if !visible {
+            self.lyrics_expanded = false;
+        }
         self.sidebar_width = self.clamp_sidebar(self.sidebar_width);
         self.save();
+    }
+
+    /// Effective motion preference: explicit override, otherwise the Windows
+    /// "Show animations" setting (animations off = reduce motion).
+    pub fn reduce_motion_active(&self) -> bool {
+        match self.reduce_motion {
+            Some(v) => v,
+            None => self.windows_animations.map(|on| !on).unwrap_or(false),
+        }
+    }
+
+    /// Set the "Reduzir animações" option (`None` follows Windows).
+    pub fn set_reduce_motion(&mut self, value: Option<bool>) {
+        self.reduce_motion = value;
+        self.schedule_save();
     }
 
     pub fn toggle_zen_mode(&mut self) {
@@ -1360,7 +1648,9 @@ impl App {
             ctx.memory_mut(|m| m.request_focus(egui::Id::new("search_edit")));
         }
         if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
-            if self.menu.is_some() {
+            if self.shortcuts_open {
+                self.shortcuts_open = false;
+            } else if self.menu.is_some() {
                 self.menu = None;
             } else if self.accent_picker {
                 self.accent_picker = false;
@@ -1375,12 +1665,27 @@ impl App {
             }
             return;
         }
-        let typing = self.modal.is_some()
+        let overlay_blocks = self.modal.is_some()
             || self.settings_open
             || self.eq_popup
             || self.accent_picker
-            || self.menu.is_some()
-            || ctx.memory(|m| m.focused().is_some());
+            || self.menu.is_some();
+        let text_focus = ctx.memory(|m| m.focused().is_some());
+        // "?" (Shift+/) or F1 toggles the shortcuts overlay. It is allowed to
+        // close the overlay itself, but not while typing in a field or when
+        // another dialog is on top.
+        if !self.hidden && !overlay_blocks && (self.shortcuts_open || !text_focus) {
+            let help_key = ctx.input_mut(|i| {
+                i.consume_key(Modifiers::NONE, Key::F1)
+                    || i.consume_key(Modifiers::NONE, Key::Questionmark)
+                    || i.consume_key(Modifiers::SHIFT, Key::Questionmark)
+                    || i.consume_key(Modifiers::SHIFT, Key::Slash)
+            });
+            if help_key {
+                self.shortcuts_open = !self.shortcuts_open;
+            }
+        }
+        let typing = overlay_blocks || self.shortcuts_open || text_focus;
         if typing || self.hidden {
             return;
         }
@@ -1471,6 +1776,10 @@ impl App {
                             self.settings_open = false;
                         }
                     }
+                    "settings_scroll" => {
+                        let v = arg.parse::<f32>().unwrap_or(0.0);
+                        ctx.memory_mut(|m| m.data.insert_temp(egui::Id::new("settings_scroll"), v));
+                    }
                     "play" => {
                         if let Ok(i) = arg.parse::<usize>() {
                             if let Some(t) = self.tracks.get(i) {
@@ -1548,6 +1857,15 @@ impl App {
                         }
                     }
                     "lyrics" => self.set_lyrics_visible(arg == "on"),
+                    "lyrics_expanded" => self.lyrics_expanded = arg == "on",
+                    "shortcuts" => self.shortcuts_open = arg == "on",
+                    "reduce_motion" => {
+                        self.set_reduce_motion(match arg {
+                            "on" => Some(true),
+                            "off" => Some(false),
+                            _ => None,
+                        });
+                    }
                     "favorite" => {
                         if let Ok(i) = arg.parse::<usize>() {
                             if let Some(t) = self.tracks.get(i) {
@@ -1676,6 +1994,10 @@ impl App {
             self.window_rect = egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(ir.width(), ir.height()));
         }
         self.window_rect = egui::Rect::from_min_size(Pos2::ZERO, ctx.screen_rect().size());
+        // the expanded floating lyrics panel only exists on narrow layouts
+        if self.lyrics_expanded && (!self.show_lyrics || self.window_rect.width() > 1160.0) {
+            self.lyrics_expanded = false;
+        }
 
         // async work
         if self.covers.poll(ctx) {
@@ -1690,6 +2012,15 @@ impl App {
         }
         if self.audio.take_finished() {
             self.on_track_finished(ctx);
+        }
+        // cached Windows "show animations" preference (re-read every 2 s while
+        // the option follows the OS)
+        let anim_due = self.anim_poll_at.map(|t| Instant::now() >= t).unwrap_or(true);
+        if anim_due {
+            self.anim_poll_at = Some(Instant::now() + Duration::from_millis(2000));
+            if let Some(on) = query_windows_animations() {
+                self.windows_animations = Some(on);
+            }
         }
         // tray events
         while let Ok(msg) = self.tray_rx.try_recv() {
@@ -1734,6 +2065,27 @@ impl App {
             } else {
                 self.quitting = true;
                 self.save();
+            }
+        }
+        // minimize to tray: intercept the minimize transition once, hide the
+        // window (removing it from the taskbar) and latch `was_minimized` so the
+        // restore command does not immediately hide it again.
+        let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+        if !self.hidden {
+            if minimized
+                && !self.was_minimized
+                && !self.quitting
+                && self.close_to_tray
+                && (self.tray_present || self.tray.is_some())
+            {
+                // Hiding an iconic window makes Windows overwrite its normal
+                // placement with the off-screen iconic rect; remember the
+                // restored rect first so the tray click can bring it back.
+                remember_main_placement();
+                self.hide_window(ctx);
+                self.was_minimized = true;
+            } else if !minimized {
+                self.was_minimized = false;
             }
         }
 

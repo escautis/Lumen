@@ -4,8 +4,10 @@
 //! ring (`audio::Shared`). Every frame the analyzer runs a 2048-point FFT over
 //! that window and exposes 48 log-spaced, smoothed bands (35 Hz - 16 kHz) plus
 //! bass / mid / treble envelopes, and decimates the same window into a short
-//! auto-gained oscilloscope waveform. The hero waves are painted from these
-//! values, so bass, mids and treble really move the visualizer.
+//! oscilloscope waveform. The liquid spectrum is painted from these values:
+//! every displacement is proportional to the live signal, so when the sound
+//! drops (or pauses) the wave collapses back onto the artwork disc instead of
+//! keeping an idle shape.
 
 use crate::audio::{AudioEngine, SPEC_N};
 
@@ -14,15 +16,25 @@ pub const BANDS: usize = 48;
 pub const WAVE_N: usize = 192;
 const MIN_HZ: f32 = 35.0;
 const MAX_HZ: f32 = 16000.0;
-const DB_LO: f32 = -56.0;
-const DB_HI: f32 = -6.0;
+const DB_LO: f32 = -54.0;
+const DB_HI: f32 = -8.0;
 /// Mono samples used for the waveform (the newest slice of the ring).
 const WAVE_SPAN: usize = 1152;
+/// Fixed oscilloscope gain (no auto-gain: quiet audio must look quiet).
+const WAVE_GAIN: f32 = 1.85;
+/// Band envelope attack / release time constants (seconds).
+const BAND_ATTACK: f32 = 0.035;
+const BAND_RELEASE: f32 = 0.14;
+/// Waveform smoothing time constant (seconds).
+const WAVE_SMOOTH: f32 = 0.022;
+/// Idle decay time constants (seconds) used when playback is paused.
+const IDLE_BAND_DECAY: f32 = 0.16;
+const IDLE_WAVE_DECAY: f32 = 0.10;
 
 pub struct Analyzer {
     /// Smoothed log-spaced band levels (0..1), low to high frequency.
     pub bands: [f32; BANDS],
-    /// Auto-gained oscilloscope waveform in -1..1 (newest samples last).
+    /// Fixed-gain oscilloscope waveform in -1..1 (newest samples last).
     pub wave: [f32; WAVE_N],
     /// Envelopes derived from the bands (0..1).
     pub bass: f32,
@@ -38,7 +50,6 @@ pub struct Analyzer {
     bass_idx: (usize, usize),
     mid_idx: (usize, usize),
     treble_idx: (usize, usize),
-    wave_gain: f32,
 }
 
 impl Analyzer {
@@ -84,7 +95,6 @@ impl Analyzer {
             bass_idx: (0, bass_end),
             mid_idx: (bass_end, mid_end),
             treble_idx: (mid_end, BANDS),
-            wave_gain: 0.0,
         }
     }
 
@@ -103,8 +113,8 @@ impl Analyzer {
             fft(&mut self.re, &mut self.im);
             let scale = 4.0 / SPEC_N as f32;
             let max_bin = SPEC_N / 2 - 1;
-            let attack = 1.0 - (-dt / 0.045).exp();
-            let release = 1.0 - (-dt / 0.30).exp();
+            let attack = 1.0 - (-dt / BAND_ATTACK).exp();
+            let release = 1.0 - (-dt / BAND_RELEASE).exp();
             for b in 0..BANDS {
                 let (f0, f1) = self.edges[b];
                 let k0 = (f0 * SPEC_N as f32 / sr).max(1.0);
@@ -118,28 +128,16 @@ impl Analyzer {
                 let mag = acc / (hi - lo + 1) as f32;
                 // gentle high-frequency tilt so treble stays visible
                 let tilt = 1.0 + 0.55 * (b as f32 / (BANDS - 1) as f32);
-                let db = 20.0 * (mag * tilt + 1e-7).log10();
-                let v = ((db - DB_LO) / (DB_HI - DB_LO)).clamp(0.0, 1.0).powf(1.3);
+                let v = band_unit(mag * tilt);
                 let cur = self.bands[b];
                 let k = if v > cur { attack } else { release };
                 self.bands[b] = cur + (v - cur) * k;
             }
 
-            // ---- oscilloscope waveform from the newest samples
+            // ---- oscilloscope waveform from the newest samples (fixed gain)
             let start = SPEC_N - WAVE_SPAN;
-            let mut rms = 0.0f32;
-            for &s in &self.samples[start..] {
-                rms += s * s;
-            }
-            rms = (rms / WAVE_SPAN as f32).sqrt();
-            let target_gain = if rms > 0.0012 { (0.26 / rms).clamp(0.0, 6.0) } else { 0.0 };
-            let gk = if target_gain > self.wave_gain {
-                1.0 - (-dt / 0.06).exp()
-            } else {
-                1.0 - (-dt / 0.22).exp()
-            };
-            self.wave_gain += (target_gain - self.wave_gain) * gk;
-            let smooth = 1.0 - (-dt / 0.018).exp();
+            let dc = mean_dc(&self.samples[start..]);
+            let smooth = 1.0 - (-dt / WAVE_SMOOTH).exp();
             let chunk = WAVE_SPAN / WAVE_N;
             for (j, slot) in self.wave.iter_mut().enumerate() {
                 let a = start + j * chunk;
@@ -149,27 +147,38 @@ impl Analyzer {
                     sum += s;
                 }
                 let avg = sum / (b - a).max(1) as f32;
-                // remove residual DC so the loop stays centred
-                let v = ((avg - mean_dc(&self.samples[start..])) * self.wave_gain).clamp(-1.0, 1.0);
+                let v = wave_sample(avg, dc);
                 *slot += (v - *slot) * smooth;
             }
         } else {
-            let decay_b = (-dt / 0.32).exp();
-            let decay_w = (-dt / 0.28).exp();
-            for b in &mut self.bands {
-                *b *= decay_b;
-                if *b < 0.002 {
-                    *b = 0.0;
-                }
-            }
-            for w in &mut self.wave {
-                *w *= decay_w;
-                if w.abs() < 0.002 {
-                    *w = 0.0;
-                }
-            }
-            self.wave_gain *= decay_w;
+            self.decay_idle(dt);
+            return;
         }
+        self.recompute_env();
+    }
+
+    /// Let every band and waveform sample fall back to rest. Used while paused
+    /// and exposed so tests can assert the retraction without an audio device.
+    pub fn decay_idle(&mut self, dt: f32) {
+        let dt = dt.clamp(0.001, 0.5);
+        let decay_b = (-dt / IDLE_BAND_DECAY).exp();
+        let decay_w = (-dt / IDLE_WAVE_DECAY).exp();
+        for b in &mut self.bands {
+            *b *= decay_b;
+            if *b < 0.002 {
+                *b = 0.0;
+            }
+        }
+        for w in &mut self.wave {
+            *w *= decay_w;
+            if w.abs() < 0.002 {
+                *w = 0.0;
+            }
+        }
+        self.recompute_env();
+    }
+
+    fn recompute_env(&mut self) {
         self.bass = macro_env(&self.bands, self.bass_idx);
         self.mid = macro_env(&self.bands, self.mid_idx);
         self.treble = macro_env(&self.bands, self.treble_idx);
@@ -177,7 +186,20 @@ impl Analyzer {
     }
 
     pub fn is_idle(&self) -> bool {
-        self.level < 0.01
+        self.level < 0.01 && self.wave.iter().all(|v| v.abs() < 0.01)
+    }
+
+    /// Test helper: replace the band array and refresh the envelopes.
+    #[cfg(test)]
+    pub(crate) fn set_bands_test(&mut self, bands: [f32; BANDS]) {
+        self.bands = bands;
+        self.recompute_env();
+    }
+
+    /// Test helper: frequency ranges of the bass / mid / treble envelopes.
+    #[cfg(test)]
+    pub(crate) fn band_ranges_test(&self) -> ((usize, usize), (usize, usize), (usize, usize)) {
+        (self.bass_idx, self.mid_idx, self.treble_idx)
     }
 }
 
@@ -185,6 +207,17 @@ impl Default for Analyzer {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Map a linear FFT magnitude to a 0..1 band level using the dB window.
+fn band_unit(mag: f32) -> f32 {
+    let db = 20.0 * (mag.max(0.0) + 1e-7).log10();
+    ((db - DB_LO) / (DB_HI - DB_LO)).clamp(0.0, 1.0).powf(1.25)
+}
+
+/// Fixed-gain, DC-free oscilloscope sample in -1..1.
+fn wave_sample(avg: f32, dc: f32) -> f32 {
+    ((avg - dc) * WAVE_GAIN).clamp(-1.0, 1.0)
 }
 
 fn mean_dc(samples: &[f32]) -> f32 {
@@ -286,5 +319,46 @@ mod tests {
         assert!(a.treble > 0.01 && a.treble <= 1.0);
         assert_eq!((a.bass_idx.0, a.treble_idx.1), (0, BANDS));
         assert!(a.bass_idx.1 < a.mid_idx.1 && a.mid_idx.1 < a.treble_idx.0 + 1);
+    }
+
+    #[test]
+    fn silence_retracts_envelopes_and_wave() {
+        let mut a = Analyzer::new();
+        a.bands = [0.9; BANDS];
+        a.wave = [0.8; WAVE_N];
+        a.recompute_env();
+        assert!(a.level > 0.5, "loud input must raise level: {}", a.level);
+        // half a second of silence: down to ~5% (bands) and < 1% (wave)
+        a.decay_idle(0.5);
+        assert!(a.level < 0.07, "level did not collapse: {}", a.level);
+        assert!(a.wave.iter().all(|v| v.abs() < 0.02), "wave did not collapse");
+        // after a couple of seconds everything is exactly at rest
+        for _ in 0..8 {
+            a.decay_idle(0.5);
+        }
+        assert!(a.is_idle(), "analyzer should be idle: level={} wave={:?}", a.level, a.wave[0]);
+        assert_eq!(a.bass + a.mid + a.treble + a.level, 0.0);
+    }
+
+    #[test]
+    fn wave_gain_is_fixed_and_bounded() {
+        // quiet signal stays quiet (no auto-gain), loud signal saturates at +-1
+        let quiet = wave_sample(0.05, 0.0);
+        let loud = wave_sample(2.0, 0.0);
+        assert!((quiet - 0.05 * WAVE_GAIN).abs() < 1e-5, "quiet={quiet}");
+        assert_eq!(loud, 1.0);
+        assert_eq!(wave_sample(-2.0, 0.0), -1.0);
+        // DC is removed before scaling
+        assert_eq!(wave_sample(0.4, 0.4), 0.0);
+    }
+
+    #[test]
+    fn band_scale_is_monotonic() {
+        let lo = band_unit(0.0001);
+        let mid = band_unit(0.05);
+        let hi = band_unit(1.0);
+        assert_eq!(lo, 0.0);
+        assert!(mid > 0.2 && mid < 1.0, "mid={mid}");
+        assert_eq!(hi, 1.0);
     }
 }

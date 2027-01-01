@@ -933,6 +933,8 @@ impl Store {
             "eq_gains": [0.0, 0.0, 0.0, 0.0, 0.0],
             "close_to_tray": true,
             "tray_hint_shown": false,
+            // optional: absent/null follows the Windows "show animations" setting
+            "reduce_motion": null,
             "accent_color": crate::theme::DEFAULT_ACCENT,
             "sort_mode": "added",
             "list_scale": 1.0,

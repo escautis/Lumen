@@ -85,6 +85,21 @@ impl App {
         let close_r = Rect::from_center_size(Pos2::new(right_pad - 15.0, cy), egui::vec2(30.0, 30.0));
         let max_r = Rect::from_center_size(Pos2::new(close_r.left() - 5.0 - 15.0, cy), egui::vec2(30.0, 30.0));
         let min_r = Rect::from_center_size(Pos2::new(max_r.left() - 5.0 - 15.0, cy), egui::vec2(30.0, 30.0));
+        let help_r = Rect::from_center_size(Pos2::new(min_r.left() - 5.0 - 15.0, cy), egui::vec2(30.0, 30.0));
+        if crate::widgets::icon_button(
+            ui,
+            "win_help",
+            help_r,
+            "help",
+            17.0,
+            "Atalhos de teclado (?)",
+            self.shortcuts_open,
+            false,
+            true,
+            &t,
+        ) {
+            self.shortcuts_open = !self.shortcuts_open;
+        }
         {
             let resp = ui.interact(close_r, Id::new("win_close"), Sense::click());
             if resp.hovered() {
@@ -110,7 +125,7 @@ impl App {
         }
 
         // ---- search box
-        let avail = (min_r.left() - 12.0 - (x + 4.0)).max(0.0);
+        let avail = (help_r.left() - 12.0 - (x + 4.0)).max(0.0);
         let want = if compact { avail } else { (rect.width() * 0.35).min(340.0).min(avail) };
         if want > 90.0 {
             let search = Rect::from_min_size(Pos2::new(x + 4.0, cy - 19.5), egui::vec2(want, 39.0));

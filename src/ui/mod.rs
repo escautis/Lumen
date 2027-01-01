@@ -203,11 +203,30 @@ impl App {
             self.draw_lyrics(ui, lr, false);
             right -= lw + WORKSPACE_GAP;
         }
-        let center = Rect::from_min_max(Pos2::new(x, area.top()), Pos2::new(right.max(x), area.bottom()));
+        let mut center = Rect::from_min_max(Pos2::new(x, area.top()), Pos2::new(right.max(x), area.bottom()));
+        // Narrow layouts: lyrics collapse into a slim bottom strip; expanding
+        // opens the floating panel over the workspace (wide layouts keep the
+        // inline panel untouched).
+        let narrow_lyrics = self.show_lyrics && (narrow || compact);
+        let mut strip_rect: Option<Rect> = None;
+        if narrow_lyrics && !self.lyrics_expanded {
+            let strip_h = lyrics::LYRICS_STRIP_H;
+            if center.width() > 180.0 && center.height() > strip_h + 180.0 {
+                let strip = Rect::from_min_max(
+                    Pos2::new(center.left(), area.bottom() - strip_h),
+                    Pos2::new(center.right(), area.bottom()),
+                );
+                center = Rect::from_min_max(center.min, Pos2::new(center.right(), strip.top() - 10.0));
+                strip_rect = Some(strip);
+            }
+        }
         if center.width() > 40.0 {
             self.draw_center(ui, center);
         }
-        if self.show_lyrics && (narrow || compact) {
+        if let Some(strip) = strip_rect {
+            self.draw_lyrics_strip(ui, strip);
+        }
+        if narrow_lyrics && self.lyrics_expanded {
             // floating lyrics panel over the workspace, anchored to the right
             let w = 350.0f32.min(full.width() - 30.0);
             let top = full.top() + if compact { 68.0 } else { 78.0 };

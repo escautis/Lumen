@@ -1,6 +1,6 @@
 [package]
 name = "fedra-music"
-version = "3.1.0"
+version = "3.2.0"
 edition = "2021"
 description = "Fedra Music - player de musica offline para Windows"
 license = "MIT"

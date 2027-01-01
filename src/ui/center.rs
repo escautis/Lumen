@@ -73,13 +73,29 @@ impl App {
         // ---- artwork disc geometry + cover texture (also feeds the wave palette)
         let tex = tr.as_ref().and_then(|tr| self.covers.get(&tr.path, 640));
         let pal = waves::wave_colors(self, tr.as_ref(), &t);
-        let disc_r = stage_w * 0.46 * 0.5;
+        // Disc fills 46% of the stage width, but never grows past a third of
+        // the available height so the liquid spectrum keeps room on short
+        // windows (and never overlaps the meta block).
+        let disc_r = (stage_w * 0.46 * 0.5).min(stage_h * 0.33);
+        let reduce_motion = self.reduce_motion_active();
+        let animate = !reduce_motion;
 
-        // ---- halo (breathing when playing, tinted with the artwork colour)
-        waves::paint_halo(&p, c, stage_w, stage_h, playing, now, !t.dark, pal.primary);
+        // ---- halo (breathing when playing, tinted with the artwork colour; still with reduce motion)
+        waves::paint_halo(&p, c, stage_w, stage_h, playing, now, !t.dark, pal.primary, animate);
 
-        // ---- reactive waves (live audio bands + waveform, cover palette)
-        waves::paint_waves(&p, &self.analyzer, c, disc_r, stage_w, stage_h, playing, now, !t.dark, &pal);
+        // ---- liquid spectrum hugging the disc (live mirrored bands + waveform, cover palette)
+        waves::paint_waves(
+            &p,
+            &self.analyzer,
+            c,
+            disc_r,
+            stage_w,
+            stage_h,
+            if animate { now } else { 0.0 },
+            !t.dark,
+            &pal,
+            animate,
+        );
 
         p.circle_filled(c + egui::vec2(0.0, 8.0 * k.max(0.6)), disc_r * 1.04, Color32::from_black_alpha(150));
         p.circle_filled(c, disc_r + 7.0 * k.max(0.5), Rgba::new(5, 5, 7, 200).c());

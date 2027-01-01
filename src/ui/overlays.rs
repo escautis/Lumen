@@ -8,7 +8,8 @@ use crate::icons::paint_icon;
 use crate::library;
 use crate::theme::Rgba;
 use crate::widgets::{
-    draw_text, elide, fbold, freg, fsemi, hex_of, icon_button, pill_button, rgb_of, rounded_fill, slider_h, PillStyle,
+    draw_text, elide, fbold, freg, fsemi, hex_of, icon_button, pill_button, rgb_of, rounded_fill, slider_h, text_width,
+    PillStyle,
 };
 use crate::{App, Menu, Modal, View, FAVORITES_ID};
 
@@ -89,6 +90,7 @@ impl App {
         self.draw_settings_popup(ui, full);
         self.draw_modal_layer(ui, full);
         self.draw_accent_picker_layer(ui, full);
+        self.draw_shortcuts_overlay(ui, full);
         self.draw_toast(ui, full, dock);
     }
 
@@ -423,6 +425,108 @@ impl App {
         ui.ctx().memory_mut(|m| m.data.insert_temp(key, rgb));
         if blocker_clicked_outside(ui, &blocker, &[rect]) {
             self.accent_picker = false;
+        }
+    }
+
+    // ------------------------------------------------------------ shortcuts overlay
+    fn draw_shortcuts_overlay(&mut self, ui: &mut Ui, full: Rect) {
+        if !self.shortcuts_open {
+            return;
+        }
+        const PLAY: [(&str, &str); 8] = [
+            ("Espaço", "Tocar ou pausar"),
+            ("← / →", "Voltar ou avançar 5 segundos"),
+            ("↑ / ↓", "Aumentar ou diminuir o volume"),
+            ("S", "Ativar ou desativar o aleatório"),
+            ("M", "Silenciar ou reativar o som"),
+            ("E", "Abrir o equalizador"),
+            ("L", "Mostrar ou ocultar a letra"),
+            ("?", "Abrir ou fechar os atalhos"),
+        ];
+        const APP: [(&str, &str); 6] = [
+            ("Ctrl+F", "Buscar na biblioteca"),
+            ("Ctrl+O", "Adicionar arquivos"),
+            ("Ctrl+Shift+O", "Adicionar uma pasta"),
+            ("Esc", "Fechar menus, diálogos e painéis"),
+            ("Duplo clique", "Maximizar ou restaurar a janela"),
+            ("Clique na linha", "Pular a letra para aquele trecho"),
+        ];
+        let t = self.theme.clone();
+        let p = ui.painter().clone();
+        let blocker = ui.interact(full, Id::new("block_shortcuts"), Sense::click());
+        p.rect_filled(full, 0.0, Color32::from_black_alpha(if t.dark { 120 } else { 80 }));
+
+        let panel_w = 640.0f32.min(full.width() - 28.0).max(280.0);
+        let two_cols = panel_w >= 560.0;
+        let pad = 22.0f32;
+        let row_h = 27.0f32;
+        let col_gap = 26.0f32;
+        let header_h = 28.0f32;
+        let title_h = 34.0f32;
+        let col_w = if two_cols { (panel_w - 2.0 * pad - col_gap) / 2.0 } else { panel_w - 2.0 * pad };
+        let body_rows = if two_cols {
+            PLAY.len().max(APP.len()) as f32
+        } else {
+            (PLAY.len() + APP.len()) as f32 + 0.8
+        };
+        let panel_h = (pad + title_h + header_h + body_rows * row_h + pad - 2.0).min(full.height() - 20.0);
+        let rect = Rect::from_center_size(full.center(), egui::vec2(panel_w, panel_h));
+        for (spread, av) in [(26.0f32, 46u8), (12.0, 60), (4.0, 70)] {
+            let r2 = Rect::from_min_max(
+                Pos2::new(rect.left() - spread * 0.3, rect.top() + 6.0),
+                Pos2::new(rect.right() + spread * 0.3, rect.bottom() + spread * 0.55),
+            );
+            p.rect_filled(r2, CornerRadius::same(23), Color32::from_black_alpha(av));
+        }
+        rounded_fill(&p, rect, 18.0, panel_fill(&t), Some(t.border.with_a(220)));
+
+        // header: title + hint + close
+        let head_y = rect.top() + pad + title_h * 0.5;
+        draw_text(&p, Pos2::new(rect.left() + pad, head_y), Align2::LEFT_CENTER, "Atalhos de teclado", 17.0, fbold(), t.text.c());
+        let close_r = Rect::from_center_size(Pos2::new(rect.right() - pad - 14.0, head_y), egui::vec2(28.0, 28.0));
+        let hint_w = (close_r.left() - 16.0) - (rect.left() + pad + 190.0);
+        if hint_w > 80.0 {
+            let hint = elide(&p, "Pressione ? ou F1 para fechar", 11.0, freg(), hint_w);
+            draw_text(&p, Pos2::new(close_r.left() - 12.0, head_y), Align2::RIGHT_CENTER, &hint, 11.0, freg(), t.text3.c());
+        }
+        if icon_button(ui, "shortcuts_close", close_r, "close", 14.0, "Fechar (Esc)", false, false, true, &t) {
+            self.shortcuts_open = false;
+            return;
+        }
+
+        let key_w = |k: &str| (text_width(&p, k, 10.5, fsemi()) + 16.0).max(28.0);
+        let key_col = PLAY
+            .iter()
+            .chain(APP.iter())
+            .map(|(k, _)| key_w(k))
+            .fold(0.0f32, f32::max)
+            .min(col_w * 0.46)
+            .max(28.0);
+        let draw_col = |p: &egui::Painter, x: f32, y: f32, w: f32, title: &str, rows: &[(&str, &str)]| {
+            draw_text(p, Pos2::new(x, y + header_h * 0.5 - 2.0), Align2::LEFT_CENTER, title, 12.0, fsemi(), t.text2.c());
+            let mut ry = y + header_h;
+            for (key, label) in rows {
+                let kr = Rect::from_min_size(Pos2::new(x, ry + (row_h - 21.0) * 0.5), egui::vec2(key_w(key).min(key_col), 21.0));
+                rounded_fill(p, kr, 6.0, t.input_bg.with_a(230), Some(t.border_strong.with_a(170)));
+                let kt = elide(p, key, 10.5, fsemi(), kr.width() - 8.0);
+                draw_text(p, kr.center(), Align2::CENTER_CENTER, &kt, 10.5, fsemi(), t.text.c());
+                let desc = elide(p, label, 12.0, freg(), (w - key_col - 10.0).max(30.0));
+                draw_text(p, Pos2::new(x + key_col + 10.0, ry + row_h * 0.5), Align2::LEFT_CENTER, &desc, 12.0, freg(), t.text2.c());
+                ry += row_h;
+            }
+        };
+        let top = rect.top() + pad + title_h;
+        if two_cols {
+            draw_col(&p, rect.left() + pad, top, col_w, "Reprodução", &PLAY);
+            draw_col(&p, rect.left() + pad + col_w + col_gap, top, col_w, "Aplicativo", &APP);
+        } else {
+            draw_col(&p, rect.left() + pad, top, col_w, "Reprodução", &PLAY);
+            let y2 = top + header_h + PLAY.len() as f32 * row_h + 8.0;
+            draw_col(&p, rect.left() + pad, y2, col_w, "Aplicativo", &APP);
+        }
+
+        if blocker_clicked_outside(ui, &blocker, &[rect]) {
+            self.shortcuts_open = false;
         }
     }
 

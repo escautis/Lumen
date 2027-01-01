@@ -20,6 +20,7 @@ struct Driver {
     t: f64,
     modifiers: Modifiers,
     system_theme: Option<egui::Theme>,
+    minimized: bool,
 }
 
 impl Driver {
@@ -30,6 +31,7 @@ impl Driver {
             t: 1.0,
             modifiers: Modifiers::default(),
             system_theme: None,
+            minimized: false,
         }
     }
 
@@ -45,7 +47,12 @@ impl Driver {
             system_theme: self.system_theme,
             ..Default::default()
         };
-        raw.viewports.entry(ViewportId::ROOT).or_default();
+        {
+            let vp = raw.viewports.entry(ViewportId::ROOT).or_default();
+            if self.minimized {
+                vp.minimized = Some(true);
+            }
+        }
         let ctx = self.ctx.clone();
         let _ = ctx.run(raw, |ctx| app.tick(ctx));
     }
@@ -203,11 +210,17 @@ fn probe(app: &mut fedra::App) -> Value {
         "modal": modal,
         "eq_popup": app.eq_popup,
         "settings_open": app.settings_open,
+        "shortcuts_open": app.shortcuts_open,
+        "lyrics_expanded": app.lyrics_expanded,
+        "reduce_motion": app.reduce_motion,
+        "reduce_motion_active": app.reduce_motion_active(),
+        "windows_animations": app.windows_animations,
         "theme_dark": app.theme_dark,
         "system_dark": app.system_dark,
         "accent_picker": app.accent_picker,
         "zen": app.zen_mode,
         "hidden": app.hidden,
+        "was_minimized": app.was_minimized,
         "quitting": app.quitting,
         "current": cur.as_ref().map(|t| t.title.clone()),
         "current_path": cur.as_ref().map(|t| t.path.clone()),
@@ -460,6 +473,27 @@ fn main() {
                     .unwrap_or_default();
                 app.enqueue_paths(&paths);
                 d.wait_real(&mut app, 400);
+            }
+            "minimize" => {
+                d.minimized = op.get("value").and_then(|v| v.as_bool()).unwrap_or(true);
+                d.idle(&mut app, 2);
+            }
+            "shortcuts" => {
+                app.shortcuts_open = op.get("value").and_then(|v| v.as_bool()).unwrap_or(true);
+                d.idle(&mut app, 1);
+            }
+            "lyrics_expanded" => {
+                app.lyrics_expanded = op.get("value").and_then(|v| v.as_bool()).unwrap_or(true);
+                d.idle(&mut app, 1);
+            }
+            "reduce_motion" => {
+                let v = match op.get("value").and_then(|v| v.as_str()).unwrap_or("auto") {
+                    "on" => Some(true),
+                    "off" => Some(false),
+                    _ => None,
+                };
+                app.set_reduce_motion(v);
+                d.idle(&mut app, 1);
             }
             "save" => {
                 app.save();

@@ -2,12 +2,12 @@
 //! plain lyrics with proportional scrolling, the empty state and a bottom fade.
 //! Also used as a floating panel over the workspace on narrow windows.
 
-use eframe::egui::{self, text::LayoutJob, Align2, Color32, CornerRadius, FontId, Id, Pos2, Rect, Ui};
+use eframe::egui::{self, text::LayoutJob, Align2, Color32, CornerRadius, FontId, Id, Pos2, Rect, Sense, Ui};
 
 use crate::backdrop::gradient_rect;
 use crate::icons::paint_icon;
 use crate::theme::Rgba;
-use crate::widgets::{draw_text, freg, fsemi, icon_button, paint_glass, GlassOpts};
+use crate::widgets::{draw_text, elide, freg, fsemi, icon_button, paint_glass, GlassOpts};
 use crate::App;
 
 const HEAD_H: f32 = 57.0;
@@ -16,6 +16,8 @@ const PAD_TOP: f32 = 13.0;
 const PAD_BOTTOM: f32 = 22.0;
 const LINE_PAD: f32 = 10.0;
 const FADE_H: f32 = 43.0;
+/// Height of the compact lyrics strip shown at the bottom of narrow layouts.
+pub const LYRICS_STRIP_H: f32 = 64.0;
 
 fn centered_galley(p: &egui::Painter, text: &str, size: f32, fam: egui::FontFamily, color: egui::Color32, width: f32) -> std::sync::Arc<egui::Galley> {
     let job = LayoutJob::simple(text.to_string(), FontId::new(size, fam), color, width.max(40.0));
@@ -44,12 +46,18 @@ impl App {
             return;
         }
 
-        // ---- header (57px): title + close
+        // ---- header (57px): title + collapse/close
         let head = Rect::from_min_size(Pos2::new(rect.left() + PAD_X, rect.top()), egui::vec2(rect.width() - 2.0 * PAD_X, HEAD_H));
-        draw_text(&p, Pos2::new(head.left(), head.center().y), Align2::LEFT_CENTER, "Letra expandida", 14.0, fsemi(), t.text.c());
+        draw_text(&p, Pos2::new(head.left(), head.center().y), Align2::LEFT_CENTER, "Letra", 14.0, fsemi(), t.text.c());
         let close_r = Rect::from_center_size(Pos2::new(head.right() - 14.0, head.center().y), egui::vec2(28.0, 28.0));
-        if icon_button(ui, "lyrics_close", close_r, "close", 14.0, "Fechar painel de letras", false, false, true, &t) {
-            self.set_lyrics_visible(false);
+        let close_icon = if floating { "min" } else { "close" };
+        let close_tip = if floating { "Recolher para a tira" } else { "Fechar painel de letras" };
+        if icon_button(ui, "lyrics_close", close_r, close_icon, 14.0, close_tip, false, false, true, &t) {
+            if floating {
+                self.lyrics_expanded = false;
+            } else {
+                self.set_lyrics_visible(false);
+            }
         }
         let line_y = rect.top() + HEAD_H;
         p.rect_filled(Rect::from_min_size(Pos2::new(rect.left(), line_y), egui::vec2(rect.width(), 1.0)), 0.0, t.border.with_a(200).c());
@@ -76,6 +84,115 @@ impl App {
             self.draw_empty_lyrics(&p, area, &t);
         }
         self.draw_fade(&p, rect, &t);
+    }
+
+    /// Compact bottom strip for narrow layouts: previous / current / next line.
+    /// Clicking it or its expand button opens the floating lyrics panel.
+    pub fn draw_lyrics_strip(&mut self, ui: &mut Ui, rect: Rect) {
+        let t = self.theme.clone();
+        let p = ui.painter().clone();
+        if rect.width() < 140.0 || rect.height() < 36.0 {
+            return;
+        }
+        paint_glass(self, &p, rect, 14.0, &GlassOpts::default());
+
+        // resolve the three visible lines before any mutable interaction
+        let mut prev: Option<String> = None;
+        let mut cur: Option<String> = None;
+        let mut next: Option<String> = None;
+        let mut lyric_cur = false;
+        let pos_s = self.audio.position_ms() as f64 / 1000.0;
+        if let Some(lyrics) = self.lyrics.as_ref() {
+            if lyrics.synced && !lyrics.lines.is_empty() {
+                let lines = &lyrics.lines;
+                let mut active: Option<usize> = None;
+                for (i, (ts, _)) in lines.iter().enumerate() {
+                    if *ts <= pos_s + 0.15 {
+                        active = Some(i);
+                    } else {
+                        break;
+                    }
+                }
+                match active {
+                    Some(i) => {
+                        prev = if i > 0 { Some(lines[i - 1].1.clone()) } else { None };
+                        cur = Some(lines[i].1.clone());
+                        next = lines.get(i + 1).map(|(_, s)| s.clone());
+                        lyric_cur = true;
+                    }
+                    None => {
+                        cur = Some("…".to_string());
+                        next = Some(lines[0].1.clone());
+                    }
+                }
+            } else if !lyrics.plain.trim().is_empty() {
+                let lines: Vec<&str> = lyrics.plain.lines().collect();
+                let dur = self.audio.duration_ms() as f64 / 1000.0;
+                let frac = if dur > 0.0 { (pos_s / dur).clamp(0.0, 0.999) } else { 0.0 };
+                let idx = ((frac * lines.len() as f64).floor() as usize).min(lines.len().saturating_sub(1));
+                if let Some(l) = lines.get(idx) {
+                    prev = if idx > 0 { Some(lines[idx - 1].to_string()) } else { None };
+                    cur = Some(l.to_string());
+                    next = lines.get(idx + 1).map(|s| s.to_string());
+                    lyric_cur = true;
+                }
+            }
+        }
+        if cur.is_none() {
+            cur = Some("Nenhuma letra encontrada".to_string());
+        }
+        let cur = cur.unwrap_or_default();
+
+        // expand button on the right; the strip surface is registered first so
+        // the button sits on top of it (later widgets win the pointer)
+        let expand_w = 32.0f32;
+        let expand_r = Rect::from_center_size(
+            Pos2::new(rect.right() - 12.0 - expand_w * 0.5, rect.center().y),
+            egui::vec2(expand_w, 32.0),
+        );
+        let strip_resp = ui.interact(rect, Id::new("lyrics_strip"), Sense::click());
+        let expand_clicked = icon_button(ui, "lyrics_expand", expand_r, "expand", 15.0, "Expandir letra", false, false, true, &t);
+        let over_controls = ui.input(|i| i.pointer.hover_pos().map(|hp| expand_r.contains(hp)).unwrap_or(false));
+        if strip_resp.hovered() && !over_controls {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        let strip_clicked = strip_resp.clicked()
+            && ui
+                .input(|i| i.pointer.interact_pos().map(|pos| pos.x < expand_r.left() - 2.0).unwrap_or(false));
+        if expand_clicked || strip_clicked {
+            self.lyrics_expanded = true;
+        }
+
+        // icon + previous / current / next lines
+        let icon_c = Pos2::new(rect.left() + 22.0, rect.center().y);
+        paint_icon(&p, "lyrics", Rect::from_center_size(icon_c, egui::vec2(17.0, 17.0)), t.accent.c(), 1.45);
+        let tx = rect.left() + 40.0;
+        let tw = (expand_r.left() - 10.0 - tx).max(40.0);
+        let cy = rect.center().y;
+        let step = (rect.height() * 0.27).clamp(12.0, 18.0);
+        let prev_txt = elide(&p, prev.as_deref().unwrap_or(" "), 10.5, freg(), tw);
+        draw_text(
+            &p,
+            Pos2::new(tx, cy - step),
+            Align2::LEFT_CENTER,
+            &prev_txt,
+            10.5,
+            freg(),
+            t.text3.with_a(if prev.is_some() { 255 } else { 0 }).c(),
+        );
+        let next_txt = elide(&p, next.as_deref().unwrap_or(" "), 10.5, freg(), tw);
+        draw_text(
+            &p,
+            Pos2::new(tx, cy + step),
+            Align2::LEFT_CENTER,
+            &next_txt,
+            10.5,
+            freg(),
+            t.text3.with_a(if next.is_some() { 255 } else { 0 }).c(),
+        );
+        let cur_col = if lyric_cur { t.accent_strong } else { t.text3 };
+        let cur_txt = elide(&p, &cur, 13.0, fsemi(), tw);
+        draw_text(&p, Pos2::new(tx, cy), Align2::LEFT_CENTER, &cur_txt, 13.0, fsemi(), cur_col.c());
     }
 
     fn draw_fade(&self, p: &egui::Painter, rect: Rect, t: &crate::theme::Theme) {
@@ -178,7 +295,8 @@ impl App {
             || self.modal.is_some()
             || self.eq_popup
             || self.accent_picker
-            || self.settings_open;
+            || self.settings_open
+            || self.shortcuts_open;
         let inactive_col = if t.dark { Rgba::rgb(156, 155, 162) } else { t.text3 };
         for (i, (ts, text)) in lines.iter().enumerate() {
             let y0 = area.top() + PAD_TOP + tops[i] - scroll;
