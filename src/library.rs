@@ -14,6 +14,8 @@ use regex::Regex;
 use serde_json::{json, Map, Value};
 use unicode_normalization::UnicodeNormalization;
 
+use crate::theme::Rgba;
+
 pub const AUDIO_EXTS: [&str; 9] = [".mp3", ".flac", ".wav", ".m4a", ".aac", ".ogg", ".opus", ".aiff", ".aif"];
 pub const IMAGE_EXTS: [&str; 6] = [".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif"];
 pub const COVER_NAMES: [&str; 6] = ["cover", "folder", "front", "album", "albumart", "artwork"];
@@ -189,6 +191,154 @@ pub fn square_thumb(img: &RgbaImage, size: u32) -> RgbaImage {
     }
 }
 
+/// Two-colour palette extracted from cover art (used by the hero waves).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Palette {
+    /// Main vivid colour taken from the artwork.
+    pub primary: Rgba,
+    /// Lighter analogous tint for gradients.
+    pub secondary: Rgba,
+}
+
+fn hue_deg(r: f32, g: f32, b: f32, mx: f32, mn: f32) -> f32 {
+    let d = mx - mn;
+    if d <= 1e-6 {
+        return 0.0;
+    }
+    let h = if mx == r {
+        ((g - b) / d).rem_euclid(6.0)
+    } else if mx == g {
+        (b - r) / d + 2.0
+    } else {
+        (r - g) / d + 4.0
+    };
+    (h * 60.0).rem_euclid(360.0)
+}
+
+fn hsv_to_rgb(h: f32, s: f32, v: f32) -> [u8; 3] {
+    let h = h.rem_euclid(1.0) * 6.0;
+    let i = h.floor() as i32 % 6;
+    let f = h - h.floor();
+    let p = v * (1.0 - s);
+    let q = v * (1.0 - f * s);
+    let t = v * (1.0 - (1.0 - f) * s);
+    let (r, g, b) = match i {
+        0 => (v, t, p),
+        1 => (q, v, p),
+        2 => (p, v, t),
+        3 => (p, q, v),
+        4 => (t, p, v),
+        _ => (v, p, q),
+    };
+    [
+        (r.clamp(0.0, 1.0) * 255.0).round() as u8,
+        (g.clamp(0.0, 1.0) * 255.0).round() as u8,
+        (b.clamp(0.0, 1.0) * 255.0).round() as u8,
+    ]
+}
+
+/// Extract a vivid two-colour palette from cover art. Returns None for
+/// monochrome, very dark or blank images; the caller then falls back to the
+/// UI accent colour.
+pub fn extract_palette(img: &RgbaImage) -> Option<Palette> {
+    const HB: usize = 24;
+    let (w, h) = img.dimensions();
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let step = (w.max(h) / 96).max(1);
+    let mut weight = [0.0f64; HB];
+    let mut sum = [[0.0f64; 3]; HB];
+    let mut sampled = 0usize;
+    let mut y = 0;
+    while y < h {
+        let mut x = 0;
+        while x < w {
+            let p = img.get_pixel(x, y).0;
+            sampled += 1;
+            if p[3] >= 128 {
+                let r = p[0] as f32 / 255.0;
+                let g = p[1] as f32 / 255.0;
+                let b = p[2] as f32 / 255.0;
+                let mx = r.max(g).max(b);
+                let mn = r.min(g).min(b);
+                let v = mx;
+                let s = if mx > 1e-4 { (mx - mn) / mx } else { 0.0 };
+                // skip near-black, near-grey and washed-out whites
+                if v >= 0.10 && s >= 0.10 && !(v > 0.96 && s < 0.18) {
+                    let hue = hue_deg(r, g, b, mx, mn) / 360.0;
+                    let wgt = (s * (0.25 + 0.75 * v)) as f64;
+                    let bin = ((hue * HB as f32).floor() as usize).min(HB - 1);
+                    weight[bin] += wgt;
+                    sum[bin][0] += r as f64 * wgt;
+                    sum[bin][1] += g as f64 * wgt;
+                    sum[bin][2] += b as f64 * wgt;
+                }
+            }
+            x += step;
+        }
+        y += step;
+    }
+    let best = weight
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
+        .map(|(i, _)| i)?;
+    let bw = weight[best];
+    // not enough colour to call the artwork colourful
+    if bw < (sampled as f64 * 0.012).max(0.5) {
+        return None;
+    }
+    let mr = (sum[best][0] / bw) as f32;
+    let mg = (sum[best][1] / bw) as f32;
+    let mb = (sum[best][2] / bw) as f32;
+    let mx = mr.max(mg).max(mb);
+    let mn = mr.min(mg).min(mb);
+    let hue = hue_deg(mr, mg, mb, mx, mn) / 360.0;
+    let sat = if mx > 1e-4 { (mx - mn) / mx } else { 0.0 };
+    let val = mx;
+    let (ps, pv) = ((sat * 1.30 + 0.10).clamp(0.40, 0.95), val.max(0.76).clamp(0.60, 0.95));
+    let (ss, sv) = ((ps * 0.86).clamp(0.28, 0.90), (pv + 0.18).clamp(0.74, 1.0));
+    let p = hsv_to_rgb(hue, ps, pv);
+    let s = hsv_to_rgb(hue + 0.07, ss, sv);
+    Some(Palette {
+        primary: Rgba::rgb(p[0], p[1], p[2]),
+        secondary: Rgba::rgb(s[0], s[1], s[2]),
+    })
+}
+
+#[cfg(test)]
+mod palette_tests {
+    use super::*;
+
+    #[test]
+    fn palette_none_for_grey() {
+        let img = RgbaImage::from_pixel(32, 32, image::Rgba([120, 120, 120, 255]));
+        assert!(extract_palette(&img).is_none());
+        let black = RgbaImage::from_pixel(32, 32, image::Rgba([10, 10, 10, 255]));
+        assert!(extract_palette(&black).is_none());
+    }
+
+    #[test]
+    fn palette_picks_dominant_hue() {
+        let mut img = RgbaImage::from_pixel(40, 40, image::Rgba([12, 12, 12, 255]));
+        for y in 10..30 {
+            for x in 10..30 {
+                img.put_pixel(x, y, image::Rgba([230, 60, 40, 255]));
+            }
+        }
+        let p = extract_palette(&img).expect("red palette");
+        assert!(p.primary.r > 180 && p.primary.r > p.primary.g + 60, "{p:?}");
+        assert!(p.secondary.luma() > p.primary.luma(), "{p:?}");
+        let blue = RgbaImage::from_pixel(24, 24, image::Rgba([40, 90, 220, 255]));
+        let pb = extract_palette(&blue).expect("blue palette");
+        assert!(pb.primary.b > pb.primary.r && pb.primary.b > 150, "{pb:?}");
+        let green = RgbaImage::from_pixel(24, 24, image::Rgba([40, 200, 90, 255]));
+        let pg = extract_palette(&green).expect("green palette");
+        assert!(pg.primary.g > pg.primary.r && pg.primary.g > 150, "{pg:?}");
+    }
+}
+
 struct CoverReq {
     key: String,
     path: String,
@@ -199,6 +349,7 @@ struct CoverDone {
     key: String,
     size: u32,
     image: Option<RgbaImage>,
+    palette: Option<Palette>,
 }
 
 /// Asynchronous cover/thumbnail loader; keeps cover I/O off the UI thread.
@@ -206,6 +357,7 @@ pub struct CoverStore {
     tx: Sender<CoverReq>,
     rx: Receiver<CoverDone>,
     cache: HashMap<(String, u32), Option<TextureHandle>>,
+    palettes: HashMap<String, Option<Palette>>,
     pending: HashSet<(String, u32)>,
 }
 
@@ -216,12 +368,14 @@ impl CoverStore {
         let ctx2 = ctx.clone();
         let _ = std::thread::Builder::new().name("FedraCovers".into()).spawn(move || {
             while let Ok(req) = req_rx.recv() {
-                let image = decode_cover(&req.path).map(|img| square_thumb(&img, req.size.max(1)));
-                let _ = done_tx.send(CoverDone { key: req.key, size: req.size, image });
+                let decoded = decode_cover(&req.path);
+                let palette = decoded.as_ref().and_then(extract_palette);
+                let image = decoded.map(|img| square_thumb(&img, req.size.max(1)));
+                let _ = done_tx.send(CoverDone { key: req.key, size: req.size, image, palette });
                 ctx2.request_repaint();
             }
         });
-        Self { tx: req_tx, rx: done_rx, cache: HashMap::new(), pending: HashSet::new() }
+        Self { tx: req_tx, rx: done_rx, cache: HashMap::new(), palettes: HashMap::new(), pending: HashSet::new() }
     }
 
     /// Drain finished cover jobs and upload them as textures.
@@ -229,7 +383,7 @@ impl CoverStore {
         let mut any = false;
         while let Ok(done) = self.rx.try_recv() {
             any = true;
-            let k = (done.key, done.size);
+            let k = (done.key.clone(), done.size);
             self.pending.remove(&k);
             let tex = done.image.map(|img| {
                 let ci = eframe::egui::ColorImage::from_rgba_unmultiplied(
@@ -242,9 +396,19 @@ impl CoverStore {
             if self.cache.len() > 1600 {
                 self.cache.retain(|_, v| v.is_none());
             }
+            if self.palettes.len() > 4000 {
+                self.palettes.clear();
+            }
+            self.palettes.insert(done.key, done.palette);
             self.cache.insert(k, tex);
         }
         any
+    }
+
+    /// Palette extracted from a track's cover art (None while loading, when
+    /// the track has no cover, or when the artwork is monochrome).
+    pub fn palette(&self, path: &str) -> Option<Palette> {
+        self.palettes.get(&norm_key(path)).copied().flatten()
     }
 
     /// Returns a cached texture, queueing a background load on first request.

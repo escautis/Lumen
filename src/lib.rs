@@ -8,6 +8,7 @@ pub mod audio;
 pub mod backdrop;
 pub mod icons;
 pub mod library;
+pub mod spectrum;
 pub mod theme;
 pub mod ui;
 pub mod widgets;

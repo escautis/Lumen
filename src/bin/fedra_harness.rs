@@ -245,6 +245,12 @@ fn probe(app: &mut fedra::App) -> Value {
         "sidebar_rows": sidebar_rows,
         "list_title": list_title,
         "frame": app.frame_count,
+        "spec_level": app.analyzer.level,
+        "spec_bass": app.analyzer.bass,
+        "spec_mid": app.analyzer.mid,
+        "spec_treble": app.analyzer.treble,
+        "spec_wave_max": app.analyzer.wave.iter().fold(0.0f32, |m, v| m.max(v.abs())),
+        "palette": app.index.get(&app.current_key).and_then(|&i| app.covers.palette(&app.tracks[i].path)).map(|p| format!("#{:02X}{:02X}{:02X}", p.primary.r, p.primary.g, p.primary.b)),
     })
 }
 

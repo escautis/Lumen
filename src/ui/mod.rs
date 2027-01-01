@@ -8,6 +8,7 @@ mod overlays;
 mod settings;
 mod sidebar;
 mod topbar;
+mod waves;
 
 use eframe::egui::{self, Context, Id, Pos2, Rect, Stroke, StrokeKind, Ui};
 

@@ -7,7 +7,8 @@ Player de música offline para Windows, escrito em Rust (v3, visual renovado). E
 - Reprodução local de MP3, FLAC, WAV, M4A/AAC, OGG Vorbis, AIFF/AIF (decodificação via Symphonia, saída via cpal/WASAPI)
 - Fila de áudio com buffer amplo (1,2 s) e thread de áudio em prioridade Pro Audio
 - Equalizador de 5 bandas (60 Hz, 230 Hz, 910 Hz, 3,6 kHz, 14 kHz) com 9 presets e modo personalizado, em pop-up flutuante
-- Palco central com capa circular, spectrum radial animado (2 anéis) e halo que respira enquanto toca
+- Palco central com capa circular, spectrum reativo em ondas ao redor do disco (analisador FFT + forma de onda do áudio ao vivo: graves, médios e agudos movem os anéis; cores extraídas da capa da música, com a cor de destaque como reserva) e halo que respira enquanto toca
+- Ícone próprio (bruxa de chapéu com fone e onda de áudio) embutido no executável, na janela, na bandeja e usado como capa padrão
 - Letras `.lrc` sincronizadas na mesma pasta da música (clique na linha para pular), com linha ativa destacada e fade inferior
 - Biblioteca com capas dos arquivos, miniaturas assíncronas e capa padrão embutida
 - Playlists (criar, renomear, excluir, adicionar pela música), Favoritas e Tocadas recentemente
@@ -44,7 +45,7 @@ Requer toolchain Rust `stable-x86_64-pc-windows-gnu` (não precisa de MSVC nem d
 cargo build --release
 ```
 
-O executável fica em `target\release\FedraMusic.exe`.
+O executável fica em `target\release\FedraMusic.exe`. O `build.rs` embute o ícone e as informações de versão no exe usando o `windres` do MinGW (o mesmo do toolchain GNU).
 
 ## Estrutura
 
@@ -52,8 +53,11 @@ O executável fica em `target\release\FedraMusic.exe`.
 - `src/app.rs`: estado do app, biblioteca, fila, reprodução, bandeja, atalhos e ciclo de vida
 - `src/bin/fedra_harness.rs`: driver de testes in-process (feature opcional `harness`)
 - `src/ui/`: interface desenhada com egui (`topbar`, `sidebar`, `center`, `settings`, `lyrics`, `dock`, `overlays`)
-- `src/audio.rs`: motor de áudio (Symphonia + cpal), reamostragem, EQ biquad e limitador
-- `src/library.rs`: leitura de tags/capas, cache de miniaturas, letras `.lrc`, store e migração
+- `src/audio.rs`: motor de áudio (Symphonia + cpal), reamostragem, EQ biquad, limitador e amostragem para o spectrum
+- `src/spectrum.rs`: analisador em tempo real (FFT de 2048 pontos, 48 bandas log, envelopes de graves/médios/agudos e forma de onda)
+- `src/ui/waves.rs`: pintura do halo e das ondas reativas ao redor da capa
+- `src/library.rs`: leitura de tags/capas, extração de paleta da capa, cache de miniaturas, letras `.lrc`, store e migração
+- `build.rs`: recurso de ícone e versão do executável (windres)
 - `src/backdrop.rs`: foto de fundo, vidro fosco e gradientes
 - `src/theme.rs`: paletas e derivação do tema
 - `src/widgets.rs`, `src/icons.rs`: componentes desenhados à mão e ícones vetoriais

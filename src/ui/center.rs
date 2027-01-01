@@ -1,7 +1,7 @@
 //! Center card pages: Now Playing hero (circular artwork + spectrum) and the
 //! Playlists hub.
 
-use eframe::egui::{self, Align2, Color32, CornerRadius, Id, Pos2, Rect, Sense, Stroke, StrokeKind, Ui};
+use eframe::egui::{self, Align2, Color32, CornerRadius, Id, Pos2, Rect, Sense, Stroke, Ui};
 
 use crate::audio::PlayState;
 use crate::icons::paint_icon;
@@ -9,8 +9,9 @@ use crate::library;
 use crate::theme::Rgba;
 use crate::widgets::{
     draw_text, elide, fbold, fmt_time, freg, fsemi, icon_button, paint_cover, paint_disc_cover, paint_glass, pill_button,
-    plain_icon_button, text_width, GlassOpts, PillStyle,
+    plain_icon_button, GlassOpts, PillStyle,
 };
+use super::waves;
 use crate::{App, Modal, View, FAVORITES_ID};
 
 impl App {
@@ -69,18 +70,20 @@ impl App {
         let c = stage.center();
         let k = (stage_w / 590.0).max(0.35);
 
-        // ---- halo (breathing when playing)
-        paint_halo(&p, c, stage_w, stage_h, playing, now, !t.dark);
-
-        // ---- spectrum rings
-        paint_spectrum(&p, c, stage_w, stage_h, playing, now, !t.dark);
-
-        // ---- artwork disc
+        // ---- artwork disc geometry + cover texture (also feeds the wave palette)
+        let tex = tr.as_ref().and_then(|tr| self.covers.get(&tr.path, 640));
+        let pal = waves::wave_colors(self, tr.as_ref(), &t);
         let disc_r = stage_w * 0.46 * 0.5;
+
+        // ---- halo (breathing when playing, tinted with the artwork colour)
+        waves::paint_halo(&p, c, stage_w, stage_h, playing, now, !t.dark, pal.primary);
+
+        // ---- reactive waves (live audio bands + waveform, cover palette)
+        waves::paint_waves(&p, &self.analyzer, c, disc_r, stage_w, stage_h, playing, now, !t.dark, &pal);
+
         p.circle_filled(c + egui::vec2(0.0, 8.0 * k.max(0.6)), disc_r * 1.04, Color32::from_black_alpha(150));
         p.circle_filled(c, disc_r + 7.0 * k.max(0.5), Rgba::new(5, 5, 7, 200).c());
-        p.circle_filled(c, disc_r + 3.0, Rgba::new(170, 133, 255, 30).c());
-        let tex = tr.as_ref().and_then(|tr| self.covers.get(&tr.path, 640));
+        p.circle_filled(c, disc_r + 3.0, pal.primary.with_a(36).c());
         let tex_ref = tex.as_ref().or(self.default_cover.as_ref());
         paint_disc_cover(&p, c, disc_r, tex_ref, Rgba::rgb(0, 0, 0));
         p.circle_stroke(c, disc_r - 0.5, Stroke::new(1.0, Rgba::new(244, 239, 255, 56).c()));
@@ -295,160 +298,4 @@ impl App {
             self.delete_playlist(&id);
         }
     }
-}
-
-/// Soft radial halo behind the artwork: elliptical vertex-coloured fan whose
-/// alpha follows the reference radial-gradient, breathing while playing.
-fn paint_halo(p: &egui::Painter, c: Pos2, w: f32, h: f32, playing: bool, time: f32, light: bool) {
-    let k = (w / 590.0).max(0.35);
-    let breathe = 0.5 + 0.5 * (time * std::f32::consts::TAU / 2.1).sin();
-    let scale = if playing { 1.01 + 0.09 * breathe } else { 1.0 };
-    let op = (if playing { 0.53 + 0.41 * breathe } else { 0.76 }) * if light { 0.55 } else { 1.0 };
-    // CSS radial-gradient(circle farthest-corner): gradient radius reaches the
-    // stage corner, scaled 1.06 by the halo's inset transform.
-    let base_r = (w * 0.5).hypot(h * 0.5) * 1.06 * scale;
-    // (radius fraction of base_r, rgb, alpha before opacity)
-    let stops: [(f32, [f32; 3], f32); 5] = [
-        (0.0, [120.0, 72.0, 242.0], 0.035),
-        (0.22, [120.0, 72.0, 242.0], 0.035),
-        (0.39, [139.0, 83.0, 255.0], 0.16),
-        (0.50, [112.0, 57.0, 222.0], 0.12),
-        (0.70, [112.0, 57.0, 222.0], 0.0),
-    ];
-    let seg = 64usize;
-    let mut mesh = egui::Mesh::default();
-    let col_of = |s: &(f32, [f32; 3], f32)| -> Color32 {
-        let a = (s.2 * op * 255.0).clamp(0.0, 255.0) as u8;
-        Rgba::new(s.1[0] as u8, s.1[1] as u8, s.1[2] as u8, a).c()
-    };
-    mesh.colored_vertex(c, col_of(&stops[0]));
-    for s in stops.iter().skip(1) {
-        let r = base_r * s.0;
-        let col = col_of(s);
-        for i in 0..seg {
-            let a = i as f32 / seg as f32 * std::f32::consts::TAU;
-            mesh.colored_vertex(Pos2::new(c.x + a.cos() * r, c.y + a.sin() * r), col);
-        }
-    }
-    // soft outer skirt (blur tail, filter: blur(17px)): transparent ring beyond the last stop
-    let skirt_r = base_r * 0.70 + 17.0 * k;
-    let skirt = Color32::from_rgba_premultiplied(0, 0, 0, 0);
-    for i in 0..seg {
-        let a = i as f32 / seg as f32 * std::f32::consts::TAU;
-        mesh.colored_vertex(Pos2::new(c.x + a.cos() * skirt_r, c.y + a.sin() * skirt_r), skirt);
-    }
-    let ring_n = stops.len(); // rings after the center: 4 stops + skirt
-    for i in 0..seg {
-        let j = (i + 1) % seg;
-        mesh.add_triangle(0, 1 + i as u32, 1 + j as u32);
-        for ring in 0..(ring_n - 1) {
-            let a0 = 1 + (ring * seg + i) as u32;
-            let a1 = 1 + (ring * seg + j) as u32;
-            let b0 = 1 + ((ring + 1) * seg + i) as u32;
-            let b1 = 1 + ((ring + 1) * seg + j) as u32;
-            mesh.add_triangle(a0, b0, a1);
-            mesh.add_triangle(a1, b0, b1);
-        }
-    }
-    p.add(egui::Shape::mesh(mesh));
-}
-
-/// One radial spectrum bar with the reference's along-the-bar gradient: base
-/// colour at the orbit, lighter colour at the tip, rounded caps.
-fn paint_bar(p: &egui::Painter, p0: Pos2, p1: Pos2, width: f32, c_base: Rgba, c_tip: Rgba, op: f32) {
-    let a = (op.clamp(0.0, 1.0) * 255.0).round() as u8;
-    let c0 = c_base.with_a(a);
-    let c1 = c_tip.with_a(a);
-    let d = p1 - p0;
-    if d.length_sq() < 0.01 {
-        p.circle_filled(p0, width * 0.5, c1.c());
-        return;
-    }
-    let n = egui::vec2(-d.y, d.x).normalized() * (width * 0.5);
-    let mut mesh = egui::Mesh::default();
-    mesh.colored_vertex(p0 - n, c0.c());
-    mesh.colored_vertex(p0 + n, c0.c());
-    mesh.colored_vertex(p1 - n, c1.c());
-    mesh.colored_vertex(p1 + n, c1.c());
-    mesh.add_triangle(0, 1, 2);
-    mesh.add_triangle(1, 3, 2);
-    p.add(egui::Shape::mesh(mesh));
-    p.circle_filled(p0, width * 0.5, c0.c());
-    p.circle_filled(p1, width * 0.5, c1.c());
-}
-
-/// Radial spectrum: outer ring (64 dark bars) + inner ring (48 violet bars).
-/// Bars grow from the orbit radius outwards and only animate while playing.
-fn paint_spectrum(p: &egui::Painter, c: Pos2, w: f32, h: f32, playing: bool, time: f32, light: bool) {
-    let k = (w / 590.0).max(0.32);
-    let tau = std::f32::consts::TAU;
-
-    // ---- outer ring (spectrum-black; softened greys on the light theme)
-    let n = 64usize;
-    let orbit = 0.35 * h;
-    let bw = 3.0 * k;
-    let (c_a, c_b) = if light {
-        (Rgba::rgb(0xd9, 0xd6, 0xe2), Rgba::rgb(0x9f, 0x9a, 0xb0))
-    } else {
-        (Rgba::rgb(0x21, 0x1e, 0x27), Rgba::rgb(0x51, 0x49, 0x5b))
-    };
-    for i in 0..n {
-        let fi = i as f32;
-        let wave = (fi * 1.71 + 1.2).sin() * 0.5 + 0.5;
-        let second = (fi * 0.63 + 2.4).sin() * 0.5 + 0.5;
-        let rest = (5.0 + wave * 8.0) * k;
-        let peak = rest + (13.0 + second * 28.0) * k;
-        let dur = 0.62 + (((i * 7) % 64) as f32 / 64.0) * 0.78;
-        let delay = -(((i * 5) % 64) as f32 / 64.0) * dur;
-        let s = loop_phase(time, dur, delay, playing);
-        let hgt = rest + (peak - rest) * s;
-        let op = if playing { 0.55 + (0.92 - 0.55) * s } else { 1.0 };
-        let ang = fi * (tau / n as f32);
-        let dir = egui::vec2(ang.sin(), -ang.cos());
-        let p0 = c + dir * orbit;
-        let p1 = c + dir * (orbit + hgt);
-        let glow = if light { Rgba::rgb(178, 172, 196) } else { c_a.mix(Rgba::rgb(54, 47, 65), 0.7) };
-        let gl_a = ((if playing { 70.0 } else { 40.0 }) * op) as u8;
-        p.line_segment([p0, p1], Stroke::new(bw + 4.0 * k, glow.with_a(gl_a).c()));
-        paint_bar(p, p0, p1, bw, c_a, c_b, op);
-    }
-
-    // ---- inner ring (spectrum-purple, accent violet)
-    let n = 48usize;
-    let orbit = 0.275 * h;
-    let bw = 3.5 * k;
-    let (c_a, c_b) = if light {
-        (Rgba::rgb(0x8b, 0x6c, 0xe8), Rgba::rgb(0xc9, 0xb6, 0xff))
-    } else {
-        (Rgba::rgb(0x60, 0x41, 0x97), Rgba::rgb(0xc0, 0xa5, 0xff))
-    };
-    for i in 0..n {
-        let fi = i as f32;
-        let wave = (fi * 1.71 + 3.8).sin() * 0.5 + 0.5;
-        let second = (fi * 0.63 + 7.6).sin() * 0.5 + 0.5;
-        let rest = (4.0 + wave * 6.0) * k;
-        let peak = rest + (10.0 + second * 21.0) * k;
-        let dur = 0.31 + (((i * 7) % 48) as f32 / 48.0) * 0.53;
-        let delay = -(((i * 5) % 48) as f32 / 48.0) * dur;
-        let s = loop_phase(time, dur, delay, playing);
-        let hgt = rest + (peak - rest) * s;
-        let op = if playing { 0.55 + (1.0 - 0.55) * s } else { 1.0 };
-        let ang = fi * (tau / n as f32);
-        let dir = egui::vec2(ang.sin(), -ang.cos());
-        let p0 = c + dir * orbit;
-        let p1 = c + dir * (orbit + hgt);
-        let glow_a = ((if playing { 100.0 } else { 52.0 }) * op) as u8;
-        p.line_segment([p0, p1], Stroke::new(bw + 6.0 * k, Rgba::new(167, 139, 250, glow_a).c()));
-        paint_bar(p, p0, p1, bw, c_a, c_b, op);
-    }
-}
-
-/// 0 at rest, rising to 1 at half the cycle (CSS alternate ease-in-out).
-fn loop_phase(time: f32, dur: f32, delay: f32, playing: bool) -> f32 {
-    if !playing {
-        return 0.0;
-    }
-    let ph = ((time + delay) / dur).rem_euclid(1.0);
-    let tri = 1.0 - (2.0 * ph - 1.0).abs();
-    tri * tri * (3.0 - 2.0 * tri)
 }

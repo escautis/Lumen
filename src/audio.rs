@@ -6,7 +6,7 @@
 use std::collections::VecDeque;
 use std::fs::File;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -203,6 +203,9 @@ enum Cmd {
     Shutdown,
 }
 
+/// Number of mono samples kept in the lock-free waveform tap (power of two).
+pub const SPEC_N: usize = 2048;
+
 pub struct Shared {
     state: AtomicU8,
     position_ms: AtomicU64,
@@ -212,6 +215,10 @@ pub struct Shared {
     buffers: AtomicU64,
     active: AtomicBool,
     priority_ok: AtomicBool,
+    /// Ring of the latest mono output samples (f32 bits) for the visualizer.
+    spec: Box<[AtomicU32]>,
+    spec_pos: AtomicU64,
+    out_sr: AtomicU32,
 }
 
 impl Shared {
@@ -225,7 +232,16 @@ impl Shared {
             buffers: AtomicU64::new(0),
             active: AtomicBool::new(false),
             priority_ok: AtomicBool::new(false),
+            spec: (0..SPEC_N).map(|_| AtomicU32::new(0)).collect::<Vec<_>>().into_boxed_slice(),
+            spec_pos: AtomicU64::new(0),
+            out_sr: AtomicU32::new(48000),
         }
+    }
+
+    #[inline]
+    fn push_spec(&self, v: f32) {
+        let i = self.spec_pos.fetch_add(1, Ordering::Relaxed) as usize & (SPEC_N - 1);
+        self.spec[i].store(v.to_bits(), Ordering::Relaxed);
     }
 }
 
@@ -556,6 +572,8 @@ where
             }
             idx += 1;
         }
+        // waveform tap for the visualizer (post EQ / volume, mono)
+        shared.push_spec(if has_audio { (l + r) * 0.5 } else { 0.0 });
         if has_audio {
             // nothing else; loop keeps filling
         } else if idx >= data.len() {
@@ -626,6 +644,7 @@ fn run_audio_thread(rx: Receiver<Cmd>, evt_tx: Sender<Evt>, shared: Arc<Shared>,
     let config: cpal::StreamConfig = supported.into();
     let out_sr = config.sample_rate.0;
     let out_ch = config.channels as usize;
+    shared.out_sr.store(out_sr, Ordering::Release);
     {
         let mut p = play.lock().unwrap();
         p.out_sr = out_sr;
@@ -938,6 +957,17 @@ impl AudioEngine {
     }
     pub fn priority_ok(&self) -> bool {
         self.shared.priority_ok.load(Ordering::Relaxed)
+    }
+    /// Latest mono output samples (most recent last) for the visualizer.
+    /// Returns the output sample rate.
+    pub fn spectrum_snapshot(&self, out: &mut [f32]) -> u32 {
+        let n = out.len().min(SPEC_N);
+        let pos = self.shared.spec_pos.load(Ordering::Relaxed);
+        for (i, slot) in out.iter_mut().enumerate().take(n) {
+            let idx = (pos.wrapping_sub(n as u64) + i as u64) as usize & (SPEC_N - 1);
+            *slot = f32::from_bits(self.shared.spec[idx].load(Ordering::Relaxed));
+        }
+        self.shared.out_sr.load(Ordering::Acquire)
     }
     /// Returns true once when the current track reached its natural end.
     pub fn take_finished(&mut self) -> bool {

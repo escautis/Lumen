@@ -13,6 +13,7 @@ use serde_json::{json, Value};
 use crate::audio::{AudioEngine, Evt, PlayState};
 use crate::backdrop::Backdrop;
 use crate::library::{CoverStore, Lyrics, Playlist, Store, Track};
+use crate::spectrum::Analyzer;
 use crate::theme::Theme;
 use crate::{audio, backdrop, library, theme, widgets};
 
@@ -137,8 +138,10 @@ pub struct App {
     pub zen_mode: bool,
     // audio + textures
     pub audio: AudioEngine,
+    pub analyzer: Analyzer,
     pub covers: CoverStore,
     pub default_cover: Option<TextureHandle>,
+    pub tick_at: Option<Instant>,
     // ui ephemeral
     pub search: String,
     pub settings_open: bool,
@@ -375,8 +378,10 @@ impl App {
             nav_idx: 0,
             zen_mode: false,
             audio: AudioEngine::new(volume, muted, eq_gains),
+            analyzer: Analyzer::new(),
             covers: CoverStore::new(ctx),
             default_cover,
+            tick_at: None,
             search: String::new(),
             settings_open: false,
             eq_popup: false,
@@ -1552,6 +1557,25 @@ impl App {
                         }
                     }
                     "save" => self.save(),
+                    "specdump" => {
+                        let p = self.index.get(&self.current_key).and_then(|&i| self.covers.palette(&self.tracks[i].path));
+                        let wave_max = self.analyzer.wave.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+                        let bands_max = self.analyzer.bands.iter().fold(0.0f32, |m, v| m.max(*v));
+                        let pal = p.map(|p| format!("#{:02X}{:02X}{:02X}", p.primary.r, p.primary.g, p.primary.b));
+                        let j = serde_json::json!({
+                            "level": self.analyzer.level,
+                            "bass": self.analyzer.bass,
+                            "mid": self.analyzer.mid,
+                            "treble": self.analyzer.treble,
+                            "wave_max": wave_max,
+                            "bands_max": bands_max,
+                            "palette": pal,
+                            "accent": self.accent_color,
+                            "playing": self.audio.state() == PlayState::Playing,
+                            "frame": self.frame_count,
+                        });
+                        let _ = std::fs::write(dir.join("spec.json"), j.to_string());
+                    }
                     _ => {}
                 }
             }
@@ -1619,6 +1643,9 @@ impl App {
     /// One frame of application logic + UI. Runs inside eframe or a bare egui Context.
     pub fn tick(&mut self, ctx: &Context) {
         self.frame_count += 1;
+        let now_i = Instant::now();
+        let dt = self.tick_at.map(|t| (now_i - t).as_secs_f32()).unwrap_or(0.033).clamp(0.001, 0.5);
+        self.tick_at = Some(now_i);
         // follow the OS theme in real time when the theme is "auto"
         let ctx_dark = system_theme_from_ctx(ctx);
         let sys_dark = match ctx_dark {
@@ -1669,6 +1696,7 @@ impl App {
             self.handle_tray_msg(ctx, msg);
         }
         let st = self.audio.state();
+        self.analyzer.update(&self.audio, st == PlayState::Playing, dt);
         if self.tray_prev_state != Some(st) {
             self.tray_prev_state = Some(st);
             if let Some(item) = &self.tray_toggle_item {
@@ -1725,7 +1753,7 @@ impl App {
         }
         // repaint cadence: smooth during playback, relaxed otherwise
         if st == PlayState::Playing {
-            ctx.request_repaint_after(Duration::from_millis(50));
+            ctx.request_repaint_after(Duration::from_millis(33));
         } else {
             ctx.request_repaint_after(Duration::from_millis(180));
         }
@@ -1745,14 +1773,23 @@ pub fn run() -> eframe::Result<()> {
             win_h = sh.clamp(600.0, 3000.0);
         }
     }
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title(APP_NAME)
-            .with_decorations(false)
-            .with_resizable(true)
-            .with_inner_size([win_w, win_h])
-            .with_min_inner_size([900.0, 600.0]),
-        ..Default::default()
+    // window icon (taskbar / alt-tab); the exe file icon is embedded by build.rs
+    let app_icon = {
+        let bytes: &[u8] = include_bytes!("../assets/icon.png");
+        image::load_from_memory(bytes).ok().map(|im| {
+            let img = im.to_rgba8();
+            std::sync::Arc::new(egui::IconData { rgba: img.as_raw().clone(), width: img.width(), height: img.height() })
+        })
     };
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title(APP_NAME)
+        .with_decorations(false)
+        .with_resizable(true)
+        .with_inner_size([win_w, win_h])
+        .with_min_inner_size([900.0, 600.0]);
+    if let Some(ic) = app_icon {
+        viewport = viewport.with_icon(ic);
+    }
+    let options = eframe::NativeOptions { viewport, ..Default::default() };
     eframe::run_native(APP_NAME, options, Box::new(|cc| Ok(Box::new(App::new(cc)))))
 }
