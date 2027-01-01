@@ -68,6 +68,21 @@ impl App {
         p.rect_filled(rect, 0.0, t.bar_bg.with_a(245).c());
         let line = if t.dark { white(19) } else { black(16) };
         p.rect_filled(Rect::from_min_size(rect.min, egui::vec2(rect.width(), 1.0)), 0.0, line.c());
+        // Liquid spectrum filling the whole dock behind every control: rises
+        // from the bottom edge, coloured by the theme accent, tapering to zero
+        // at both ends so it reads as an organic wave rather than a box.
+        if self.analyzer.level > 0.001 {
+            let animate = !self.reduce_motion_active();
+            let now = ui.input(|i| i.time) as f32;
+            waves::paint_dock_wave(
+                &p,
+                rect,
+                &self.analyzer,
+                &t,
+                if animate { now } else { 0.0 },
+                animate,
+            );
+        }
 
         let (pad_x, pad_y) = if compact { (12.0, 9.0) } else { (21.0, 11.0) };
         let inner = Rect::from_min_max(
@@ -310,27 +325,6 @@ impl App {
             Pos2::new(prog_r.right() - tw - tgap, seek_cy + 9.0),
         );
         if slider_r.width() > 20.0 {
-            // liquid line spectrum along the seek track: bass on the left,
-            // treble on the right, mirrored around the progress line. Painted
-            // first so the track and thumb of slider_h stay on top.
-            if seek_enabled && self.analyzer.level > 0.001 {
-                let pal = waves::wave_colors(self, tr.as_ref(), &t);
-                let animate = !self.reduce_motion_active();
-                let now = ui.input(|i| i.time) as f32;
-                let wave_r = Rect::from_min_max(
-                    Pos2::new(slider_r.left() + 7.0, slider_r.top()),
-                    Pos2::new(slider_r.right() - 7.0, slider_r.bottom()),
-                );
-                waves::paint_line_wave(
-                    &p,
-                    wave_r,
-                    &self.analyzer,
-                    &pal,
-                    !t.dark,
-                    if animate { now } else { 0.0 },
-                    animate,
-                );
-            }
             let r = slider_h(ui, "dock_seek", slider_r, seek_val, &t, seek_enabled, true);
             if let Some(v) = r {
                 self.seeking = true;

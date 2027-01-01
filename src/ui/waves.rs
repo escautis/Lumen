@@ -12,9 +12,11 @@
 //! bright artwork (yellow, for instance) still reads on the light glass, where
 //! the waves also get a subtle dark contour.
 //!
-//! `paint_line_wave` is the horizontal sibling used by the dock: a liquid line
-//! along the progress track, bass on the left and treble on the right, mirrored
-//! around the line and proportional to the live signal.
+//! `paint_dock_wave` is the horizontal sibling used by the dock: a filled,
+//! soft-edged liquid wave that rises from the very bottom of the player bar
+//! behind every control, bass on the left and treble on the right, coloured
+//! with the theme accent (never the cover palette) and tapered to zero at both
+//! ends so it meets the bottom like a real wave instead of square corners.
 
 use eframe::egui::{self, Pos2};
 
@@ -449,51 +451,39 @@ fn paint_fill(
     p.add(egui::Shape::mesh(mesh));
 }
 
-/// Liquid line spectrum for the dock seek row: a mirrored ribbon around the
-/// progress track, bass on the left and treble on the right, coloured by the
-/// cover palette. Amplitude and opacity follow the live signal, so it vanishes
-/// at silence and stays completely still under reduced motion.
-#[allow(clippy::too_many_arguments)]
-pub fn paint_line_wave(
-    p: &egui::Painter,
-    rect: egui::Rect,
-    a: &Analyzer,
-    col: &WaveColors,
-    light: bool,
-    time: f32,
-    animate: bool,
-) {
-    let level = a.level.clamp(0.0, 1.0);
-    let w = rect.width();
-    if w < 30.0 || level <= 0.001 {
-        return;
-    }
-    let cy = rect.center().y;
-    let max_amp = (rect.height() * 0.5 - 0.5).clamp(2.0, 8.0);
-    let n = ((w / 2.5) as usize).clamp(24, 160);
+/// Smoothly taper the wave to zero at both ends (in pixels of the rect width)
+/// so the fill meets the bottom edge without vertical cuts or square corners.
+fn edge_envelope(u: f32, width: f32, taper_px: f32) -> f32 {
+    let x = u * width;
+    let rise = (x / taper_px.max(1.0)).clamp(0.0, 1.0);
+    let fall = ((width - x) / taper_px.max(1.0)).clamp(0.0, 1.0);
+    let s = |k: f32| k * k * (3.0 - 2.0 * k);
+    s(rise) * s(fall)
+}
+
+/// Crest height profile for the dock wave (in pixels above the bottom edge).
+/// The frequency bands carry the body from bass (left) to treble (right); the
+/// waveform adds a thin travelling ripple. A heavy binomial smoothing pass
+/// softens the curve so it reads as a liquid wave, never as a pixelated line.
+fn dock_wave_profile(a: &Analyzer, n: usize, width: f32, max_h: f32, taper_px: f32, time: f32, animate: bool) -> Vec<f32> {
     let span = (WAVE_N - 1) as f32;
-    let mut amp = vec![0.0f32; n + 1];
-    let mut body_v = vec![0.0f32; n + 1];
+    let mut cur = vec![0.0f32; n + 1];
+    let mut env = vec![0.0f32; n + 1];
     for i in 0..=n {
         let u = i as f32 / n as f32;
         let band = band_frac(&a.bands, 0.0, (BANDS - 1) as f32, u);
         let wv = sample_wave(&a.wave, u * span);
         let ripple = if animate {
-            wv * (0.78 + 0.22 * (u * TAU * 3.0 - time * 2.6).sin())
+            wv * (0.72 + 0.28 * (u * TAU * 2.0 - time * 2.2).sin())
         } else {
             wv
         };
-        // The bands carry the shape from left (bass) to right (treble); the
-        // waveform is only a thin ripple. The mild lift keeps quiet-to-moderate
-        // levels readable while staying proportional (silence = nothing).
-        let body = band.powf(0.58);
-        amp[i] = (max_amp * (1.24 * body + 0.10 * ripple)).clamp(0.0, max_amp);
-        body_v[i] = body;
+        let body = band.powf(0.56);
+        cur[i] = max_h * (1.04 * body + 0.16 * ripple).clamp(0.0, 1.0);
+        env[i] = edge_envelope(u, width, taper_px);
     }
-    // Smooth along x (open-ended binomial kernel) so the line reads as liquid.
-    let mut cur = amp;
     let mut next = vec![0.0f32; n + 1];
-    for _ in 0..2 {
+    for _ in 0..3 {
         for i in 0..=n {
             let a0 = cur[i.saturating_sub(2)];
             let a1 = cur[i.saturating_sub(1)];
@@ -504,92 +494,77 @@ pub fn paint_line_wave(
         }
         std::mem::swap(&mut cur, &mut next);
     }
-    let amp = cur;
-    let white = Rgba::rgb(255, 255, 255);
-    let energy = (level * 2.0).clamp(0.0, 1.0);
-    let fill_a = (132.0 + 122.0 * energy).clamp(0.0, 254.0).round() as u8;
-    let color_at = |i: usize, alpha: u8| -> egui::Color32 {
-        let u = i as f32 / n as f32;
-        let c = col
-            .primary
-            .mix(col.secondary, 0.86 * u)
-            .mix(white, if light { 0.0 } else { 0.10 } * body_v[i]);
-        c.with_a(alpha).c()
+    for i in 0..=n {
+        cur[i] = (cur[i] * env[i]).clamp(0.0, max_h);
+    }
+    cur
+}
+
+/// Liquid spectrum filling the whole dock behind every control: a filled wave
+/// rising from the bottom edge, bass on the left and treble on the right,
+/// coloured with the theme accent (never the cover palette). The crest is
+/// feathered with a soft translucent glow and the ends taper down to the bottom
+/// so there are no square corners. Amplitude follows the live signal, so it
+/// vanishes at silence and stays still under reduced motion.
+pub fn paint_dock_wave(p: &egui::Painter, rect: egui::Rect, a: &Analyzer, t: &Theme, time: f32, animate: bool) {
+    let level = a.level.clamp(0.0, 1.0);
+    let w = rect.width();
+    let h = rect.height();
+    if w < 30.0 || h < 12.0 || level <= 0.001 {
+        return;
+    }
+    let bottom = rect.bottom();
+    let max_h = (h * 0.80).clamp(18.0, 90.0);
+    let taper = (w * 0.085).clamp(56.0, 160.0);
+    let n = ((w / 2.0) as usize).clamp(96, 640);
+    let amp = dock_wave_profile(a, n, w, max_h, taper, time, animate);
+    // Theme palette: bright accent highlight on the crest, accent body and a
+    // deeper accent toward the base, so the wave fills the bar while the
+    // controls painted on top stay readable. On the light theme the highlight
+    // token is the darker one, so the wave keeps contrast over the white bar.
+    let accent = t.accent;
+    let hi = t.accent_hi;
+    let body_col = if t.dark { accent.mix(hi, 0.22) } else { accent.mix(hi, 0.55) };
+    let base_col = if t.dark { accent.mix(t.bar_bg, 0.10) } else { accent.mix(hi, 0.80) };
+    let energy = (level * 2.4).clamp(0.0, 1.0);
+    let (a_top, a_mid, a_base) = if t.dark {
+        (142.0 + 28.0 * energy, 84.0 + 18.0 * energy, 52.0 + 12.0 * energy)
+    } else {
+        (104.0 + 22.0 * energy, 64.0 + 14.0 * energy, 38.0 + 8.0 * energy)
     };
+    let alpha = |v: f32| v.round().clamp(0.0, 255.0) as u8;
+    let c_top = hi.with_a(alpha(a_top));
+    let c_mid = body_col.with_a(alpha(a_mid));
+    let c_base = base_col.with_a(alpha(a_base));
     let clip = p.with_clip_rect(rect.intersect(p.clip_rect()));
-    // soft halo around the ribbon
-    let glow_lim = max_amp + 1.8;
-    let mut glow = egui::Mesh::default();
-    for i in 0..=n {
-        let x = rect.left() + w * i as f32 / n as f32;
-        let h = (amp[i] * 1.75 + 1.2).min(glow_lim);
-        let ga = (fill_a as f32 * 0.26).round() as u8;
-        glow.colored_vertex(Pos2::new(x, cy - h), color_at(i, ga));
-        glow.colored_vertex(Pos2::new(x, cy), color_at(i, 0));
-        glow.colored_vertex(Pos2::new(x, cy + h), color_at(i, ga));
-    }
-    for i in 0..n {
-        for row in 0..2 {
-            let a0 = (i * 3 + row) as u32;
-            let a1 = a0 + 1;
-            let b0 = ((i + 1) * 3 + row) as u32;
-            let b1 = b0 + 1;
-            glow.add_triangle(a0, b0, a1);
-            glow.add_triangle(a1, b0, b1);
-        }
-    }
-    clip.add(egui::Shape::mesh(glow));
-    // main ribbon: bright liquid crest above and below, softer toward the track
+    // 5 rows per column: transparent above the crest, feathered crest, solid
+    // body and the base sitting right on the bottom edge of the dock.
     let mut mesh = egui::Mesh::default();
-    let inner_a = (fill_a as f32 * 0.38).round() as u8;
+    let rows = 5usize;
     for i in 0..=n {
         let x = rect.left() + w * i as f32 / n as f32;
-        let h = amp[i];
-        mesh.colored_vertex(Pos2::new(x, cy - h), color_at(i, fill_a));
-        mesh.colored_vertex(Pos2::new(x, cy), color_at(i, inner_a));
-        mesh.colored_vertex(Pos2::new(x, cy + h), color_at(i, fill_a));
+        let hh = amp[i];
+        let crest = bottom - hh;
+        let y_soft = (crest - 2.0).max(rect.top());
+        let y_crest = (crest + 1.6).min(bottom);
+        let y_mid = (crest + hh * 0.48).max(y_crest).min(bottom);
+        mesh.colored_vertex(Pos2::new(x, (crest - 11.0).max(rect.top())), c_top.with_a(0).c());
+        mesh.colored_vertex(Pos2::new(x, y_soft), c_top.with_a(alpha(a_top * 0.28)).c());
+        mesh.colored_vertex(Pos2::new(x, y_crest), c_top.c());
+        mesh.colored_vertex(Pos2::new(x, y_mid), c_mid.c());
+        mesh.colored_vertex(Pos2::new(x, bottom), c_base.c());
     }
     for i in 0..n {
-        for row in 0..2 {
-            let a0 = (i * 3 + row) as u32;
+        for row in 0..(rows - 1) {
+            let a0 = (i * rows + row) as u32;
             let a1 = a0 + 1;
-            let b0 = ((i + 1) * 3 + row) as u32;
+            let b0 = ((i + 1) * rows + row) as u32;
             let b1 = b0 + 1;
             mesh.add_triangle(a0, b0, a1);
             mesh.add_triangle(a1, b0, b1);
         }
     }
     clip.add(egui::Shape::mesh(mesh));
-    // crisp crest contour: a thin bright liquid line on the upper and lower
-    // edge (a dark ink outline on the light theme so it reads on white)
-    let line_a = fill_a.max(120);
-    let line_soft = (line_a as f32 * 0.30).round() as u8;
-    let crest_ink = if light { Rgba::rgb(14, 12, 26) } else { white };
-    let crest_mix = if light { 0.34 } else { 0.42 };
-    let mut crest = egui::Mesh::default();
-    for i in 0..=n {
-        let x = rect.left() + w * i as f32 / n as f32;
-        let h = amp[i];
-        let c = col
-            .primary
-            .mix(col.secondary, 0.86 * i as f32 / n as f32)
-            .mix(crest_ink, crest_mix);
-        crest.colored_vertex(Pos2::new(x, cy - h - 0.55), c.with_a(line_a).c());
-        crest.colored_vertex(Pos2::new(x, cy - h + 0.85), c.with_a(line_soft).c());
-        crest.colored_vertex(Pos2::new(x, cy + h - 0.85), c.with_a(line_soft).c());
-        crest.colored_vertex(Pos2::new(x, cy + h + 0.55), c.with_a(line_a).c());
-    }
-    for i in 0..n {
-        let a = (i * 4) as u32;
-        let b = ((i + 1) * 4) as u32;
-        // top contour
-        crest.add_triangle(a, b, a + 1);
-        crest.add_triangle(a + 1, b, b + 1);
-        // bottom contour
-        crest.add_triangle(a + 2, b + 2, a + 3);
-        crest.add_triangle(a + 3, b + 2, b + 3);
-    }
-    clip.add(egui::Shape::mesh(crest));
 }
 
 #[cfg(test)]
@@ -719,5 +694,64 @@ mod tests {
         assert!(with_anim.iter().zip(&later).any(|(a, b)| (a - b).abs() > 1e-4), "normal mode may animate the ripple");
         assert!(reduced_a.iter().zip(&reduced_b).all(|(a, b)| (a - b).abs() < 1e-6), "reduced motion must be still");
         assert!(reduced_a.iter().any(|&r| r > 100.5), "reduced motion still shows the live amplitude");
+    }
+
+    #[test]
+    fn dock_wave_rises_from_bottom_with_tapered_edges() {
+        let mut a = Analyzer::new();
+        let n = 200;
+        let width = 1200.0;
+        let max_h = 60.0;
+        let taper = 90.0;
+        // silence: no body at all
+        let silent = dock_wave_profile(&a, n, width, max_h, taper, 0.0, true);
+        assert!(silent.iter().all(|&h| h == 0.0), "silent dock wave must be flat");
+        // full bass+treble energy
+        a.set_bands_test([0.9; BANDS]);
+        let amp = dock_wave_profile(&a, n, width, max_h, taper, 0.0, true);
+        assert!(amp.iter().all(|&h| h >= 0.0 && h <= max_h + 1e-3), "must stay within the dock");
+        assert_eq!(amp[0], 0.0);
+        assert_eq!(amp[n], 0.0);
+        assert!(amp[1..=2].iter().all(|&h| h < 4.0), "left end must taper smoothly to the bottom: {:?}", &amp[0..4]);
+        assert!(amp[n - 2..n].iter().all(|&h| h < 4.0), "right end must taper smoothly to the bottom: {:?}", &amp[n - 3..=n]);
+        let mid = amp[n / 2];
+        assert!(mid > max_h * 0.55, "loud music must fill a good part of the bar: {mid}");
+        // crest continuity: no pixelated staircase between neighbouring columns
+        // in the body (the ends taper smoothly via the edge envelope)
+        let body_amp = &amp[n / 5..4 * n / 5];
+        let max_step = body_amp.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0f32, f32::max);
+        assert!(max_step < 1.5, "crest must be smooth, max step {max_step}");
+    }
+
+    #[test]
+    fn dock_wave_maps_bass_left_and_treble_right() {
+        let mut a = Analyzer::new();
+        let n = 200;
+        let (bass_idx, _mid_idx, _treb_idx) = a.band_ranges_test();
+        let mut bass = [0.0f32; BANDS];
+        for b in &mut bass[bass_idx.0..bass_idx.1] {
+            *b = 0.9;
+        }
+        a.set_bands_test(bass);
+        let amp = dock_wave_profile(&a, n, 1200.0, 60.0, 90.0, 0.0, false);
+        let left: f32 = amp[n / 8..n / 3].iter().sum::<f32>() / (n / 8) as f32;
+        let right: f32 = amp[2 * n / 3..7 * n / 8].iter().sum::<f32>() / (n / 8) as f32;
+        assert!(left > right * 2.0, "bass must sit on the left and treble on the right: left={left} right={right}");
+    }
+
+    #[test]
+    fn dock_wave_is_still_under_reduced_motion() {
+        let mut a = Analyzer::new();
+        a.set_bands_test([0.6; BANDS]);
+        for (k, v) in a.wave.iter_mut().enumerate() {
+            *v = ((k as f32) * 0.37).sin() * 0.8;
+        }
+        let anim_a = dock_wave_profile(&a, 200, 1200.0, 60.0, 90.0, 1.7, true);
+        let anim_b = dock_wave_profile(&a, 200, 1200.0, 60.0, 90.0, 9.3, true);
+        assert!(anim_a.iter().zip(&anim_b).any(|(x, y)| (x - y).abs() > 1e-4), "normal mode animates the ripple");
+        let still_a = dock_wave_profile(&a, 200, 1200.0, 60.0, 90.0, 0.0, false);
+        let still_b = dock_wave_profile(&a, 200, 1200.0, 60.0, 90.0, 4.2, false);
+        assert!(still_a.iter().zip(&still_b).all(|(x, y)| (x - y).abs() < 1e-6), "reduced motion must be still");
+        assert!(still_a.iter().any(|&h| h > 10.0), "reduced motion still shows the live amplitude");
     }
 }
