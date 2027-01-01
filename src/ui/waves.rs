@@ -1,14 +1,20 @@
 //! Hero visualizer: soft radial halo + a liquid, Trap Nation-style spectrum
 //! painted around the artwork disc.
 //!
-//! The spectrum is a set of filled, smoothly blended radial waves that hug the
-//! circular cover art. Every crest is driven by the live analyzer (mirrored
-//! FFT bands for the low-end bulge / high-end shimmer plus the fixed-gain
-//! oscilloscope waveform for the liquid relief), with no idle offset and no
-//! breathing: when the music gets quiet or pauses, the wave retracts all the
-//! way back to the rim of the disc. Colours come from the cover art and are
-//! tuned per theme so bright artwork (yellow, for instance) still reads on the
-//! light glass, where the waves also get a subtle dark contour.
+//! The radial spectrum is a set of filled, smoothly blended waves that hug the
+//! circular cover art. Its shape follows the live FFT bands by frequency, with
+//! a clear spatial map: bass pushes the bottom, vocals and mids push the sides
+//! and treble pushes the top (mirrored left/right). The fixed-gain oscilloscope
+//! waveform only adds a thin travelling ripple on top, so it never blurs which
+//! part of the sound is loud. There is no idle offset and no breathing: when
+//! the music gets quiet or pauses, the wave retracts all the way back to the
+//! rim of the disc. Colours come from the cover art and are tuned per theme so
+//! bright artwork (yellow, for instance) still reads on the light glass, where
+//! the waves also get a subtle dark contour.
+//!
+//! `paint_line_wave` is the horizontal sibling used by the dock: a liquid line
+//! along the progress track, bass on the left and treble on the right, mirrored
+//! around the line and proportional to the live signal.
 
 use eframe::egui::{self, Pos2};
 
@@ -120,6 +126,8 @@ pub fn paint_halo(p: &egui::Painter, c: Pos2, w: f32, h: f32, playing: bool, tim
 }
 
 /// Sample the mirrored spectrum + oscilloscope into a smooth radial profile.
+/// The frequency bands carry the shape (bass at the bottom, mids/vocals on the
+/// sides, treble at the top); the waveform only adds a thin ripple on top.
 /// `band_gain` and `wave_gain` scale the two contributions; `max_amp` is the
 /// largest displacement above `rest_r` (so the crests can never outgrow the
 /// stage). `wave_flip` mirrors the waveform top-to-bottom for the inner layer.
@@ -138,7 +146,6 @@ fn liquid_profile(
     animate: bool,
 ) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
     let ang0 = -PI * 0.5;
-    let level = a.level.clamp(0.0, 1.0);
     let mut raw = vec![0.0f32; n];
     let mut tones = vec![0.0f32; n];
     let mut bands_v = vec![0.0f32; n];
@@ -152,15 +159,19 @@ fn liquid_profile(
         let m = 1.0 - (2.0 * t - 1.0).abs(); // 0 at top/bottom -> 1 at the sides
         let x = (if wave_flip { 1.0 - m } else { m }) * (WAVE_N - 1) as f32;
         let wv = sample_wave(&a.wave, x);
-        // Liquid blend: FFT band body + live waveform relief. The mild curve
+        // Frequency bands are the body: each direction keeps its own range
+        // (bottom = bass, sides = vocals/mids, top = treble). The mild curve
         // keeps moderate listening levels readable while staying strictly
         // proportional to the live signal (silence = zero displacement).
-        let mut d = band_gain * band.powf(0.72) + wave_gain * wv;
-        if animate {
-            // faint travelling swell, proportional to the signal (silence = still)
-            d += 0.03 * level * (u * TAU * 2.0 - time * 1.7).sin();
-        }
-        raw[i] = d.clamp(-0.02, 1.0);
+        let body = band_gain * band.powf(0.82);
+        // The waveform is only a thin liquid ripple, which shimmers around the
+        // ring when motion is allowed; it never reshapes the frequency map.
+        let ripple = if animate {
+            wave_gain * wv * (0.85 + 0.15 * (u * TAU * 2.0 - time * 2.1).sin())
+        } else {
+            wave_gain * wv
+        };
+        raw[i] = (body + ripple).clamp(-0.02, 1.0);
         tones[i] = u;
         bands_v[i] = band;
     }
@@ -201,11 +212,13 @@ pub fn paint_waves(
     let ang0 = -PI * 0.5;
     let t_anim = if animate { time } else { 0.0 };
 
-    // Outer wave: full mirrored spectrum (bass at the bottom, treble at the top)
-    // with the oscilloscope relief on top.
-    let (r_outer, tone, band_v) = liquid_profile(a, n, rest_r, max_amp, floor_r, 0.95, 0.52, (0.0, 1.0), false, t_anim, animate);
-    // Inner wave: treble-weighted secondary layer moving against the outer one.
-    let (r_inner, tone_in, _) = liquid_profile(a, n, rest_r, max_amp * 0.80, floor_r, 0.62, 0.34, (0.06, 0.98), true, t_anim + 0.45, animate);
+    // Outer wave: the body is the full mirrored spectrum (bass at the bottom,
+    // vocals/mids on the sides, treble at the top) and the waveform is only a
+    // thin ripple on top so the frequency map stays legible.
+    let (r_outer, tone, band_v) = liquid_profile(a, n, rest_r, max_amp, floor_r, 1.0, 0.075, (0.0, 1.0), false, t_anim, animate);
+    // Inner wave: secondary layer following the same frequency map, slightly
+    // shorter and with its own range and ripple direction.
+    let (r_inner, tone_in, _) = liquid_profile(a, n, rest_r, max_amp * 0.80, floor_r, 0.72, 0.06, (0.05, 0.97), true, t_anim + 0.45, animate);
 
     let pts_of = |radii: &[f32]| -> Vec<Pos2> {
         radii
@@ -436,6 +449,149 @@ fn paint_fill(
     p.add(egui::Shape::mesh(mesh));
 }
 
+/// Liquid line spectrum for the dock seek row: a mirrored ribbon around the
+/// progress track, bass on the left and treble on the right, coloured by the
+/// cover palette. Amplitude and opacity follow the live signal, so it vanishes
+/// at silence and stays completely still under reduced motion.
+#[allow(clippy::too_many_arguments)]
+pub fn paint_line_wave(
+    p: &egui::Painter,
+    rect: egui::Rect,
+    a: &Analyzer,
+    col: &WaveColors,
+    light: bool,
+    time: f32,
+    animate: bool,
+) {
+    let level = a.level.clamp(0.0, 1.0);
+    let w = rect.width();
+    if w < 30.0 || level <= 0.001 {
+        return;
+    }
+    let cy = rect.center().y;
+    let max_amp = (rect.height() * 0.5 - 0.5).clamp(2.0, 8.0);
+    let n = ((w / 2.5) as usize).clamp(24, 160);
+    let span = (WAVE_N - 1) as f32;
+    let mut amp = vec![0.0f32; n + 1];
+    let mut body_v = vec![0.0f32; n + 1];
+    for i in 0..=n {
+        let u = i as f32 / n as f32;
+        let band = band_frac(&a.bands, 0.0, (BANDS - 1) as f32, u);
+        let wv = sample_wave(&a.wave, u * span);
+        let ripple = if animate {
+            wv * (0.78 + 0.22 * (u * TAU * 3.0 - time * 2.6).sin())
+        } else {
+            wv
+        };
+        // The bands carry the shape from left (bass) to right (treble); the
+        // waveform is only a thin ripple. The mild lift keeps quiet-to-moderate
+        // levels readable while staying proportional (silence = nothing).
+        let body = band.powf(0.58);
+        amp[i] = (max_amp * (1.24 * body + 0.10 * ripple)).clamp(0.0, max_amp);
+        body_v[i] = body;
+    }
+    // Smooth along x (open-ended binomial kernel) so the line reads as liquid.
+    let mut cur = amp;
+    let mut next = vec![0.0f32; n + 1];
+    for _ in 0..2 {
+        for i in 0..=n {
+            let a0 = cur[i.saturating_sub(2)];
+            let a1 = cur[i.saturating_sub(1)];
+            let a2 = cur[i];
+            let a3 = cur[(i + 1).min(n)];
+            let a4 = cur[(i + 2).min(n)];
+            next[i] = (a0 + 4.0 * a1 + 6.0 * a2 + 4.0 * a3 + a4) / 16.0;
+        }
+        std::mem::swap(&mut cur, &mut next);
+    }
+    let amp = cur;
+    let white = Rgba::rgb(255, 255, 255);
+    let energy = (level * 2.0).clamp(0.0, 1.0);
+    let fill_a = (132.0 + 122.0 * energy).clamp(0.0, 254.0).round() as u8;
+    let color_at = |i: usize, alpha: u8| -> egui::Color32 {
+        let u = i as f32 / n as f32;
+        let c = col
+            .primary
+            .mix(col.secondary, 0.86 * u)
+            .mix(white, if light { 0.0 } else { 0.10 } * body_v[i]);
+        c.with_a(alpha).c()
+    };
+    let clip = p.with_clip_rect(rect.intersect(p.clip_rect()));
+    // soft halo around the ribbon
+    let glow_lim = max_amp + 1.8;
+    let mut glow = egui::Mesh::default();
+    for i in 0..=n {
+        let x = rect.left() + w * i as f32 / n as f32;
+        let h = (amp[i] * 1.75 + 1.2).min(glow_lim);
+        let ga = (fill_a as f32 * 0.26).round() as u8;
+        glow.colored_vertex(Pos2::new(x, cy - h), color_at(i, ga));
+        glow.colored_vertex(Pos2::new(x, cy), color_at(i, 0));
+        glow.colored_vertex(Pos2::new(x, cy + h), color_at(i, ga));
+    }
+    for i in 0..n {
+        for row in 0..2 {
+            let a0 = (i * 3 + row) as u32;
+            let a1 = a0 + 1;
+            let b0 = ((i + 1) * 3 + row) as u32;
+            let b1 = b0 + 1;
+            glow.add_triangle(a0, b0, a1);
+            glow.add_triangle(a1, b0, b1);
+        }
+    }
+    clip.add(egui::Shape::mesh(glow));
+    // main ribbon: bright liquid crest above and below, softer toward the track
+    let mut mesh = egui::Mesh::default();
+    let inner_a = (fill_a as f32 * 0.38).round() as u8;
+    for i in 0..=n {
+        let x = rect.left() + w * i as f32 / n as f32;
+        let h = amp[i];
+        mesh.colored_vertex(Pos2::new(x, cy - h), color_at(i, fill_a));
+        mesh.colored_vertex(Pos2::new(x, cy), color_at(i, inner_a));
+        mesh.colored_vertex(Pos2::new(x, cy + h), color_at(i, fill_a));
+    }
+    for i in 0..n {
+        for row in 0..2 {
+            let a0 = (i * 3 + row) as u32;
+            let a1 = a0 + 1;
+            let b0 = ((i + 1) * 3 + row) as u32;
+            let b1 = b0 + 1;
+            mesh.add_triangle(a0, b0, a1);
+            mesh.add_triangle(a1, b0, b1);
+        }
+    }
+    clip.add(egui::Shape::mesh(mesh));
+    // crisp crest contour: a thin bright liquid line on the upper and lower
+    // edge (a dark ink outline on the light theme so it reads on white)
+    let line_a = fill_a.max(120);
+    let line_soft = (line_a as f32 * 0.30).round() as u8;
+    let crest_ink = if light { Rgba::rgb(14, 12, 26) } else { white };
+    let crest_mix = if light { 0.34 } else { 0.42 };
+    let mut crest = egui::Mesh::default();
+    for i in 0..=n {
+        let x = rect.left() + w * i as f32 / n as f32;
+        let h = amp[i];
+        let c = col
+            .primary
+            .mix(col.secondary, 0.86 * i as f32 / n as f32)
+            .mix(crest_ink, crest_mix);
+        crest.colored_vertex(Pos2::new(x, cy - h - 0.55), c.with_a(line_a).c());
+        crest.colored_vertex(Pos2::new(x, cy - h + 0.85), c.with_a(line_soft).c());
+        crest.colored_vertex(Pos2::new(x, cy + h - 0.85), c.with_a(line_soft).c());
+        crest.colored_vertex(Pos2::new(x, cy + h + 0.55), c.with_a(line_a).c());
+    }
+    for i in 0..n {
+        let a = (i * 4) as u32;
+        let b = ((i + 1) * 4) as u32;
+        // top contour
+        crest.add_triangle(a, b, a + 1);
+        crest.add_triangle(a + 1, b, b + 1);
+        // bottom contour
+        crest.add_triangle(a + 2, b + 2, a + 3);
+        crest.add_triangle(a + 3, b + 2, b + 3);
+    }
+    clip.add(egui::Shape::mesh(crest));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -464,61 +620,103 @@ mod tests {
     }
 
     #[test]
-    fn liquid_wave_is_zero_at_rest_and_reacts_to_bass_and_treble() {
+    fn liquid_wave_maps_bass_bottom_mids_sides_treble_top() {
         let mut a = Analyzer::new();
         let n = 64;
         let rest_r = 100.0;
         let max_amp = 60.0;
         let floor_r = 98.0;
+        let prof = |a: &Analyzer| -> Vec<f32> {
+            liquid_profile(a, n, rest_r, max_amp, floor_r, 1.0, 0.075, (0.0, 1.0), false, 0.0, true).0
+        };
         // silence: every point hugs the rest radius (nothing left of the wave)
-        let (radii, _, _) = liquid_profile(&a, n, rest_r, max_amp, floor_r, 0.95, 0.52, (0.0, 1.0), false, 0.0, true);
+        let radii = prof(&a);
         assert!(radii.iter().all(|&r| (r - rest_r).abs() < 1e-4), "silent wave must collapse to the disc: {radii:?}");
         assert_eq!(a.level, 0.0);
+        let (bass_idx, mid_idx, treble_idx) = a.band_ranges_test();
 
-        // bass-only energy: bottom of the circle moves, top stays near rest
-        let (bass_idx, _, _) = a.band_ranges_test();
+        // bass-only energy: the bottom moves, sides and top stay near rest
         let mut bass_bands = [0.0f32; BANDS];
-        for b in &mut bass_bands[..bass_idx.1.min(BANDS - 1)] {
+        for b in &mut bass_bands[bass_idx.0..bass_idx.1] {
             *b = 0.9;
         }
         a.set_bands_test(bass_bands);
-        let (radii, _, _) = liquid_profile(&a, n, rest_r, max_amp, floor_r, 0.95, 0.52, (0.0, 1.0), false, 0.0, true);
-        let bottom = radii[n / 2];
-        let top = radii[0];
+        let radii = prof(&a);
+        let (top, bottom, right, left) = (radii[0], radii[n / 2], radii[n / 4], radii[3 * n / 4]);
         assert!(bottom > rest_r + 20.0, "bass must push the bottom out: bottom={bottom}");
         assert!(top < rest_r + 6.0, "bass must not push the top (treble side): top={top}");
-        assert!(bottom - top > 20.0, "bass and treble must be spatially separated");
+        assert!(right < rest_r + 6.0 && left < rest_r + 6.0, "bass stays at the bottom: right={right} left={left}");
+        assert!((right - left).abs() < 1e-3, "sides must mirror each other: right={right} left={left}");
 
-        // treble-only energy: mirrored top moves
-        let mut t = Analyzer::new();
-        let (_, _, treble_idx) = t.band_ranges_test();
+        // mid/vocal-only energy: the sides move, bottom and top stay near rest
+        let mut mid_bands = [0.0f32; BANDS];
+        for b in &mut mid_bands[mid_idx.0..mid_idx.1] {
+            *b = 0.9;
+        }
+        a.set_bands_test(mid_bands);
+        let radii = prof(&a);
+        let (top, bottom, right, left) = (radii[0], radii[n / 2], radii[n / 4], radii[3 * n / 4]);
+        assert!(right > rest_r + 20.0 && left > rest_r + 20.0, "mids/vocals must push the sides: right={right} left={left}");
+        assert!(bottom < rest_r + 6.0, "mids must not push the bottom (bass side): bottom={bottom}");
+        assert!(top < rest_r + 12.0, "mids must not push the top (treble side): top={top}");
+
+        // treble-only energy: the top moves, bottom and sides stay lower
         let mut treble_bands = [0.0f32; BANDS];
         for b in &mut treble_bands[treble_idx.0..BANDS] {
             *b = 0.9;
         }
-        t.set_bands_test(treble_bands);
-        let (radii, _, _) = liquid_profile(&t, n, rest_r, max_amp, floor_r, 0.95, 0.52, (0.0, 1.0), false, 0.0, true);
-        assert!(radii[0] > rest_r + 8.0, "treble must push the top out: {}", radii[0]);
-        assert!(radii[0] > radii[n / 2] + 8.0, "treble top must exceed the bottom");
+        a.set_bands_test(treble_bands);
+        let radii = prof(&a);
+        let (top, bottom, right) = (radii[0], radii[n / 2], radii[n / 4]);
+        assert!(top > rest_r + 18.0, "treble must push the top out: {top}");
+        assert!(bottom < rest_r + 6.0, "treble must not push the bottom: bottom={bottom}");
+        assert!(top > right + 8.0, "treble top must stand out from the sides: top={top} right={right}");
 
         // after silence decay the wave retracts back to the disc
         for _ in 0..4 {
             a.decay_idle(0.5);
         }
-        let (radii, _, _) = liquid_profile(&a, n, rest_r, max_amp, floor_r, 0.95, 0.52, (0.0, 1.0), false, 0.0, true);
+        let radii = prof(&a);
         assert!(radii.iter().all(|&r| r - rest_r < 0.5), "wave must retract when sound drops: {radii:?}");
+    }
+
+    #[test]
+    fn waveform_is_only_a_small_ripple_on_top_of_the_bands() {
+        let n = 64;
+        let rest_r = 100.0;
+        let max_amp = 60.0;
+        let floor_r = 98.0;
+        let mut a = Analyzer::new();
+        // waveform only (no bands): the ripple is small, it cannot dominate the shape
+        for (k, v) in a.wave.iter_mut().enumerate() {
+            *v = if k % 2 == 0 { 0.9 } else { -0.9 };
+        }
+        let radii = liquid_profile(&a, n, rest_r, max_amp, floor_r, 1.0, 0.075, (0.0, 1.0), false, 0.0, true).0;
+        let max_disp = radii.iter().fold(0.0f32, |m, &r| m.max((r - rest_r).abs() / max_amp));
+        assert!(max_disp > 0.01, "the waveform ripple must still show: {max_disp}");
+        assert!(max_disp < 0.12, "the waveform must stay a thin ripple, got {max_disp} of the full amplitude");
+
+        // full bands + waveform: the band body dominates and nothing outgrows max_amp
+        a.set_bands_test([0.9; BANDS]);
+        let radii = liquid_profile(&a, n, rest_r, max_amp, floor_r, 1.0, 0.075, (0.0, 1.0), false, 0.0, true).0;
+        assert!(radii.iter().all(|&r| r <= rest_r + max_amp + 1e-3 && r >= floor_r - 1e-3));
+        let avg = radii.iter().map(|&r| r - rest_r).sum::<f32>() / n as f32;
+        assert!(avg > max_amp * 0.80, "the frequency bands must carry the body: avg={avg}");
     }
 
     #[test]
     fn liquid_wave_is_time_independent_when_motion_is_reduced() {
         let mut a = Analyzer::new();
         a.set_bands_test([0.6; BANDS]);
+        for (k, v) in a.wave.iter_mut().enumerate() {
+            *v = ((k as f32) * 0.37).sin() * 0.8;
+        }
         let n = 64;
-        let with_anim = liquid_profile(&a, n, 100.0, 60.0, 98.0, 0.95, 0.52, (0.0, 1.0), false, 1.7, true).0;
-        let later = liquid_profile(&a, n, 100.0, 60.0, 98.0, 0.95, 0.52, (0.0, 1.0), false, 9.3, true).0;
-        let reduced_a = liquid_profile(&a, n, 100.0, 60.0, 98.0, 0.95, 0.52, (0.0, 1.0), false, 0.0, false).0;
-        let reduced_b = liquid_profile(&a, n, 100.0, 60.0, 98.0, 0.95, 0.52, (0.0, 1.0), false, 4.2, false).0;
-        assert!(with_anim.iter().zip(&later).any(|(a, b)| (a - b).abs() > 1e-4), "normal mode may animate");
+        let with_anim = liquid_profile(&a, n, 100.0, 60.0, 98.0, 1.0, 0.075, (0.0, 1.0), false, 1.7, true).0;
+        let later = liquid_profile(&a, n, 100.0, 60.0, 98.0, 1.0, 0.075, (0.0, 1.0), false, 9.3, true).0;
+        let reduced_a = liquid_profile(&a, n, 100.0, 60.0, 98.0, 1.0, 0.075, (0.0, 1.0), false, 0.0, false).0;
+        let reduced_b = liquid_profile(&a, n, 100.0, 60.0, 98.0, 1.0, 0.075, (0.0, 1.0), false, 4.2, false).0;
+        assert!(with_anim.iter().zip(&later).any(|(a, b)| (a - b).abs() > 1e-4), "normal mode may animate the ripple");
         assert!(reduced_a.iter().zip(&reduced_b).all(|(a, b)| (a - b).abs() < 1e-6), "reduced motion must be still");
         assert!(reduced_a.iter().any(|&r| r > 100.5), "reduced motion still shows the live amplitude");
     }

@@ -263,6 +263,317 @@ fn reveal_main_window() {
     }
 }
 
+/// Win32 RECT.
+#[cfg(windows)]
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct WinRect {
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+}
+
+/// Whether this process owns the real main Win32 window (false in the harness).
+#[cfg(windows)]
+pub(crate) fn has_real_window() -> bool {
+    main_window_hwnd() != 0
+}
+
+#[cfg(not(windows))]
+pub(crate) fn has_real_window() -> bool {
+    false
+}
+
+/// Park the main window off-screen while keeping it "visible": a hidden Win32
+/// window receives no WM_PAINT, so the egui loop would stop running. Marking
+/// it as a tool window also removes it from the taskbar and Alt+Tab. Returns
+/// false when there is no real window (test harness).
+#[cfg(windows)]
+fn park_main_window() -> bool {
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetWindowLongPtrW(hwnd: isize, index: i32) -> isize;
+        fn SetWindowLongPtrW(hwnd: isize, index: i32, val: isize) -> isize;
+        fn SetWindowPos(hwnd: isize, after: isize, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> i32;
+        fn ShowWindow(hwnd: isize, cmd: i32) -> i32;
+        fn IsIconic(hwnd: isize) -> i32;
+        fn GetSystemMetrics(index: i32) -> i32;
+        fn GetWindowRect(hwnd: isize, rc: *mut WinRect) -> i32;
+        fn GetWindowPlacement(hwnd: isize, wp: *mut WinPlacement) -> i32;
+    }
+    const GWL_EXSTYLE: i32 = -20;
+    const WS_EX_TOOLWINDOW: isize = 0x80;
+    const SWP_NOSIZE: u32 = 0x1;
+    const SWP_NOZORDER: u32 = 0x4;
+    const SWP_NOACTIVATE: u32 = 0x10;
+    const SWP_FRAMECHANGED: u32 = 0x20;
+    const SW_SHOWNOACTIVATE: i32 = 4;
+    const SM_XVIRTUALSCREEN: i32 = 76;
+    const SM_YVIRTUALSCREEN: i32 = 77;
+
+    let hwnd = main_window_hwnd();
+    if hwnd == 0 {
+        return false;
+    }
+    remember_main_placement();
+    unsafe {
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        if ex & WS_EX_TOOLWINDOW == 0 {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | WS_EX_TOOLWINDOW);
+        }
+        // Minimized windows report the tiny iconic placeholder rect, so the
+        // width comes from the remembered normal placement when available.
+        let mut w = 0i32;
+        let mut wp = WinPlacement::blank();
+        if GetWindowPlacement(hwnd, &mut wp) != 0 {
+            w = (wp.rc_right - wp.rc_left).max(200);
+        }
+        if w <= 200 {
+            let mut rc = WinRect::default();
+            GetWindowRect(hwnd, &mut rc);
+            w = (rc.right - rc.left).max(200);
+        }
+        let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        // Coming from minimize: leave the iconic state without activating or
+        // flashing on screen, then move beyond the virtual screen edge.
+        if IsIconic(hwnd) != 0 {
+            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        }
+        SetWindowPos(hwnd, 0, vx - w - 64, vy + 32, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+    }
+    true
+}
+
+/// Bring the parked main window back to its normal (or maximized) placement
+/// and restore its taskbar presence.
+#[cfg(windows)]
+fn unpark_main_window() {
+    use std::sync::atomic::Ordering;
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetWindowLongPtrW(hwnd: isize, index: i32) -> isize;
+        fn SetWindowLongPtrW(hwnd: isize, index: i32, val: isize) -> isize;
+        fn SetWindowPlacement(hwnd: isize, wp: *const WinPlacement) -> i32;
+        fn SetWindowPos(hwnd: isize, after: isize, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> i32;
+        fn ShowWindow(hwnd: isize, cmd: i32) -> i32;
+        fn SetForegroundWindow(hwnd: isize) -> i32;
+    }
+    const GWL_EXSTYLE: i32 = -20;
+    const WS_EX_TOOLWINDOW: isize = 0x80;
+    const SW_SHOWNORMAL: i32 = 1;
+    const SW_SHOWMAXIMIZED: i32 = 3;
+    const SW_SHOW: i32 = 5;
+    const SWP_NOSIZE: u32 = 0x1;
+    const SWP_NOMOVE: u32 = 0x2;
+    const SWP_NOZORDER: u32 = 0x4;
+    const SWP_NOACTIVATE: u32 = 0x10;
+    const SWP_FRAMECHANGED: u32 = 0x20;
+
+    let hwnd = main_window_hwnd();
+    if hwnd == 0 {
+        return;
+    }
+    let saved = SAVED_PLACEMENT.lock().ok().and_then(|g| *g);
+    unsafe {
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        if ex & WS_EX_TOOLWINDOW != 0 {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex & !WS_EX_TOOLWINDOW);
+        }
+        if let Some(mut sp) = saved {
+            sp.flags = 0;
+            sp.show_cmd = if SAVED_MAXIMIZED.load(Ordering::Relaxed) { SW_SHOWMAXIMIZED } else { SW_SHOWNORMAL } as u32;
+            SetWindowPlacement(hwnd, &sp);
+            ShowWindow(hwnd, sp.show_cmd as i32);
+        } else {
+            ShowWindow(hwnd, SW_SHOW);
+        }
+        SetWindowPos(hwnd, 0, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+        SetForegroundWindow(hwnd);
+    }
+}
+
+/// Primary monitor work area (taskbar excluded) in physical pixels.
+#[cfg(windows)]
+fn primary_work_area() -> Option<[f32; 4]> {
+    #[link(name = "user32")]
+    extern "system" {
+        fn SystemParametersInfoW(action: u32, param: u32, data: *mut core::ffi::c_void, win_ini: u32) -> i32;
+    }
+    const SPI_GETWORKAREA: u32 = 0x0030;
+    let mut rc = WinRect::default();
+    let ok = unsafe { SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut rc as *mut WinRect as *mut core::ffi::c_void, 0) };
+    if ok != 0 && rc.right > rc.left && rc.bottom > rc.top {
+        Some([rc.left as f32, rc.top as f32, rc.right as f32, rc.bottom as f32])
+    } else {
+        None
+    }
+}
+
+#[cfg(not(windows))]
+fn primary_work_area() -> Option<[f32; 4]> {
+    None
+}
+
+/// Scale factor of the primary monitor (where the taskbar lives).
+#[cfg(windows)]
+fn primary_dpi_scale() -> Option<f32> {
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetDpiForSystem() -> u32;
+    }
+    let dpi = unsafe { GetDpiForSystem() };
+    if (72..=480).contains(&dpi) {
+        Some(dpi as f32 / 96.0)
+    } else {
+        None
+    }
+}
+
+#[cfg(not(windows))]
+fn primary_dpi_scale() -> Option<f32> {
+    None
+}
+
+/// Localiza a janela do pop-up do mini player (título próprio, sem o nome do
+/// app para não se confundir com a janela principal).
+#[cfg(windows)]
+pub fn mini_window_hwnd() -> isize {
+    #[link(name = "user32")]
+    extern "system" {
+        fn EnumWindows(cb: unsafe extern "system" fn(isize, isize) -> i32, lparam: isize) -> i32;
+        fn GetWindowThreadProcessId(hwnd: isize, pid: *mut u32) -> u32;
+        fn GetWindowTextW(hwnd: isize, buf: *mut u16, len: i32) -> i32;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcessId() -> u32;
+    }
+    unsafe extern "system" fn find(hwnd: isize, lparam: isize) -> i32 {
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid != GetCurrentProcessId() {
+            return 1;
+        }
+        let mut title = [0u16; 64];
+        let n = GetWindowTextW(hwnd, title.as_mut_ptr(), title.len() as i32).max(0) as usize;
+        if String::from_utf16_lossy(&title[..n.min(title.len())]) != "Fedra Mini" {
+            return 1;
+        }
+        *(lparam as *mut isize) = hwnd;
+        0
+    }
+    let mut found: isize = 0;
+    unsafe {
+        EnumWindows(find, &mut found as *mut isize as isize);
+    }
+    found
+}
+
+/// Marca a janela do pop-up como janela de ferramenta antes de mostrá-la.
+/// Além de mantê-la fora da barra de tarefas e do Alt+Tab, evita que
+/// animações de abertura de janela (inclusive mods de terceiros que as
+/// aplicam) a cubram com uma cortina escura por alguns instantes.
+#[cfg(windows)]
+pub fn mark_mini_toolwindow() {
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetWindowLongPtrW(hwnd: isize, index: i32) -> isize;
+        fn SetWindowLongPtrW(hwnd: isize, index: i32, val: isize) -> isize;
+    }
+    const GWL_EXSTYLE: i32 = -20;
+    const WS_EX_TOOLWINDOW: isize = 0x80;
+    let hwnd = mini_window_hwnd();
+    if hwnd == 0 {
+        return;
+    }
+    unsafe {
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        if ex & WS_EX_TOOLWINDOW == 0 {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | WS_EX_TOOLWINDOW);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn mark_mini_toolwindow() {}
+
+/// A janela do pop-up já existe e está visível para o DWM?
+#[cfg(windows)]
+pub fn mini_window_shown() -> bool {
+    #[link(name = "user32")]
+    extern "system" {
+        fn IsWindowVisible(hwnd: isize) -> i32;
+    }
+    let h = mini_window_hwnd();
+    h != 0 && unsafe { IsWindowVisible(h) != 0 }
+}
+
+#[cfg(not(windows))]
+pub fn mini_window_shown() -> bool {
+    false
+}
+
+/// Reaplica a transparência real (DWM blur-behind com região vazia) na janela
+/// do pop-up. O winit pede isso ao criar a janela, mas o pop-up nasce oculto
+/// para não piscar no tamanho errado e o pedido se perde ao mostrá-lo depois;
+/// refazer com a janela já visível deixa os cantos arredondados e a sombra
+/// realmente transparentes sobre o desktop.
+#[cfg(windows)]
+pub fn fix_mini_transparency() {
+    #[repr(C)]
+    struct DwmBlurBehind {
+        flags: u32,
+        enable: i32,
+        blur_region: isize,
+        transition_on_maximized: i32,
+    }
+    // A importação direta de dwmapi não existe no MinGW GNU; carrega-se a DLL
+    // em tempo de execução (o Windows sempre a tem).
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LoadLibraryW(name: *const u16) -> isize;
+        fn GetProcAddress(module: isize, name: *const u8) -> isize;
+    }
+    #[link(name = "gdi32")]
+    extern "system" {
+        fn CreateRectRgn(l: i32, t: i32, r: i32, b: i32) -> isize;
+        fn DeleteObject(obj: isize) -> i32;
+    }
+    const DWM_BB_ENABLE: u32 = 0x1;
+    const DWM_BB_BLURREGION: u32 = 0x2;
+    let hwnd = mini_window_hwnd();
+    if hwnd == 0 {
+        return;
+    }
+    let dll: Vec<u16> = "dwmapi.dll".encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        let module = LoadLibraryW(dll.as_ptr());
+        if module == 0 {
+            return;
+        }
+        let proc = GetProcAddress(module, b"DwmEnableBlurBehindWindow\0".as_ptr());
+        if proc == 0 {
+            return;
+        }
+        let enable_blur: unsafe extern "system" fn(isize, *const DwmBlurBehind) -> i32 =
+            std::mem::transmute(proc);
+        let region = CreateRectRgn(0, 0, -1, -1);
+        let bb = DwmBlurBehind {
+            flags: DWM_BB_ENABLE | DWM_BB_BLURREGION,
+            enable: 1,
+            blur_region: region,
+            transition_on_maximized: 0,
+        };
+        enable_blur(hwnd, &bb);
+        DeleteObject(region);
+    }
+}
+
+#[cfg(not(windows))]
+pub fn fix_mini_transparency() {}
+
 #[cfg(not(windows))]
 fn remember_main_placement() {}
 
@@ -295,6 +606,11 @@ pub enum Menu {
 #[derive(Clone, Debug)]
 pub enum TrayMsg {
     Show,
+    /// Clique esquerdo na bandeja: alterna o mini player (ou foca a janela
+    /// principal quando ela está visível). `rect` é o retângulo físico do ícone.
+    Mini { rect: Option<[f32; 4]> },
+    /// Duplo clique na bandeja: abre a janela principal.
+    MiniOpen,
     Toggle,
     Prev,
     Next,
@@ -399,6 +715,13 @@ pub struct App {
     pub tray_prev_state: Option<PlayState>,
     /// True when a tray icon exists (or is emulated by the test harness).
     pub tray_present: bool,
+    /// Mini player pop-up da bandeja.
+    pub mini: crate::ui::MiniState,
+    /// Ignora transições de minimizar até este instante (logo após restaurar).
+    pub suppress_minimize_until: Option<Instant>,
+    /// Harness de testes: desenha o mini player como sobreposição no contexto
+    /// raiz em vez de abrir uma janela própria.
+    pub mini_overlay: bool,
     // test harness (enabled only when FEDRA_TEST_DIR is set)
     pub test_dir: Option<std::path::PathBuf>,
 }
@@ -644,6 +967,9 @@ impl App {
             tray_rx,
             tray_prev_state: None,
             tray_present: false,
+            mini: crate::ui::MiniState::default(),
+            suppress_minimize_until: None,
+            mini_overlay: false,
             test_dir: std::env::var("FEDRA_TEST_DIR").ok().filter(|s| !s.is_empty()).map(PathBuf::from),
         };
 
@@ -696,8 +1022,8 @@ impl App {
         }
 
         // The tray callbacks run on the OS window thread, outside egui's event
-        // loop. Sending the message alone is not enough: when the main window
-        // is hidden the loop is asleep, so wake it up with a repaint request.
+        // loop. Sending the message alone is not enough: wake the loop with a
+        // repaint request so the next frame drains the tray channel.
         let tx1 = self.tray_tx.clone();
         let tx2 = self.tray_tx.clone();
         let ctx1 = ctx.clone();
@@ -713,25 +1039,38 @@ impl App {
                 _ => return,
             };
             let _ = tx1.send(msg);
-            // A hidden window does not paint, so show it first: the next frame
-            // then drains the tray message (restore, play/pause or quit).
+            // For really hidden/iconic windows (fallback path) surface them so
+            // the event loop keeps painting; a parked window is already
+            // visible off-screen and this is a no-op.
             reveal_main_window();
             ctx1.request_repaint();
         }));
         TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| {
-            if let TrayIconEvent::Click {
-                button: tray_icon::MouseButton::Left,
-                button_state: tray_icon::MouseButtonState::Up,
-                ..
-            } = event
-            {
-                let _ = tx2.send(TrayMsg::Show);
-                reveal_main_window();
-                ctx2.request_repaint();
-            }
+            let msg = match event {
+                TrayIconEvent::Click {
+                    button: tray_icon::MouseButton::Left,
+                    button_state: tray_icon::MouseButtonState::Up,
+                    rect,
+                    ..
+                } => {
+                    let x0 = rect.position.x as f32;
+                    let y0 = rect.position.y as f32;
+                    let x1 = (rect.position.x + rect.size.width as f64) as f32;
+                    let y1 = (rect.position.y + rect.size.height as f64) as f32;
+                    TrayMsg::Mini { rect: Some([x0, y0, x1, y1]) }
+                }
+                TrayIconEvent::DoubleClick { button: tray_icon::MouseButton::Left, .. } => TrayMsg::MiniOpen,
+                _ => return,
+            };
+            let _ = tx2.send(msg);
+            ctx2.request_repaint();
         }));
 
-        let mut builder = TrayIconBuilder::new().with_tooltip("Fedra Music").with_menu(Box::new(menu));
+        let mut builder = TrayIconBuilder::new()
+            .with_tooltip("Fedra Music")
+            .with_menu(Box::new(menu))
+            // Right click opens the menu; left click toggles the mini player.
+            .with_menu_on_left_click(false);
         if let Some(ic) = icon {
             builder = builder.with_icon(ic);
         }
@@ -752,36 +1091,118 @@ impl App {
     }
 
     fn restore_window(&mut self, ctx: &Context) {
-        ctx.send_viewport_cmd(ViewportCommand::Visible(true));
-        ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
-        ctx.send_viewport_cmd(ViewportCommand::Focus);
+        let was_parked = self.hidden;
+        // O pop-up da bandeja dá lugar à janela principal.
+        crate::ui::mini::close_mini(self, false);
+        self.mini.pending = None;
+        if has_real_window() {
+            #[cfg(windows)]
+            {
+                if was_parked {
+                    unpark_main_window();
+                } else {
+                    reveal_main_window();
+                }
+            }
+            ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, ViewportCommand::Minimized(false));
+            self.suppress_minimize_until = Some(Instant::now() + Duration::from_millis(450));
+        } else {
+            ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, ViewportCommand::Minimized(false));
+        }
+        ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, ViewportCommand::Focus);
         self.hidden = false;
         ctx.request_repaint();
     }
 
     fn hide_window(&mut self, ctx: &Context) {
         self.save();
-        ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+        crate::ui::mini::close_mini(self, false);
+        self.mini.pending = None;
+        let mut parked = false;
+        #[cfg(windows)]
+        if has_real_window() {
+            parked = park_main_window();
+        }
+        if !parked {
+            ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, ViewportCommand::Visible(false));
+        }
         self.hidden = true;
         ctx.request_repaint();
+    }
+
+    fn open_mini(&mut self, ctx: &Context, rect: Option<[f32; 4]>) {
+        let ppp = primary_dpi_scale().unwrap_or_else(|| ctx.pixels_per_point()).max(0.5);
+        let monitor = ctx.input(|i| i.viewport().monitor_size);
+        let work = primary_work_area();
+        let pos = crate::ui::mini::mini_position(rect, ppp, monitor, work);
+        let now = Instant::now();
+        self.mini.pos = Some(pos);
+        self.mini.anchor = rect;
+        self.mini.open = true;
+        self.mini.blur_at = None;
+        self.mini.was_focused = false;
+        self.mini.focused = false;
+        self.mini.revealed = false;
+        self.mini.focus_sent = false;
+        self.mini.transparent_fixed = false;
+        self.mini.closed_blur = false;
+        self.mini.closed_at = None;
+        ctx.request_repaint();
+    }
+
+    /// Clique esquerdo na bandeja.
+    fn on_tray_click(&mut self, ctx: &Context, rect: Option<[f32; 4]>) {
+        let now = Instant::now();
+        // O clique que segue um duplo clique não deve reabrir o pop-up.
+        if let Some(t) = self.mini.last_double {
+            if now.duration_since(t) < Duration::from_millis(450) {
+                return;
+            }
+        }
+        if self.mini.open {
+            // alterna: clique na bandeja com o pop-up aberto fecha
+            crate::ui::mini::close_mini(self, false);
+            ctx.request_repaint();
+            return;
+        }
+        // Se o pop-up acabou de fechar por perda de foco, este é o mesmo
+        // clique no ícone: não reabre.
+        if self.mini.closed_blur {
+            if let Some(t) = self.mini.closed_at {
+                if now.duration_since(t) < Duration::from_millis(500) {
+                    self.mini.closed_blur = false;
+                    self.mini.closed_at = None;
+                    return;
+                }
+            }
+        }
+        if !self.hidden {
+            // janela principal visível: o clique só a traz para frente
+            self.restore_window(ctx);
+            return;
+        }
+        // Espera curta para distinguir clique simples de duplo clique.
+        self.mini.pending = Some((now, rect));
+        ctx.request_repaint_after(Duration::from_millis(230));
     }
 
     fn handle_tray_msg(&mut self, ctx: &Context, msg: TrayMsg) {
         match msg {
             TrayMsg::Show => self.restore_window(ctx),
-            TrayMsg::Toggle => {
-                if self.hidden {
-                    self.restore_window(ctx);
-                } else {
-                    self.toggle_play(ctx);
-                }
+            TrayMsg::Mini { rect } => self.on_tray_click(ctx, rect),
+            TrayMsg::MiniOpen => {
+                self.mini.last_double = Some(Instant::now());
+                self.mini.pending = None;
+                self.restore_window(ctx);
             }
+            TrayMsg::Toggle => self.toggle_play(ctx),
             TrayMsg::Prev => self.prev_track(ctx),
             TrayMsg::Next => self.next_track(ctx, false),
             TrayMsg::Quit => {
                 self.quitting = true;
                 self.save();
-                ctx.send_viewport_cmd(ViewportCommand::Close);
+                ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, ViewportCommand::Close);
             }
         }
     }
@@ -1248,7 +1669,7 @@ impl App {
         self.current_duration = 0.0;
         self.audio.stop();
         self.seeking = false;
-        ctx.send_viewport_cmd(ViewportCommand::Title(APP_NAME.to_string()));
+        ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, ViewportCommand::Title(APP_NAME.to_string()));
         if let Some(tray) = &self.tray {
             let _ = tray.set_tooltip(Some(APP_NAME));
         }
@@ -1286,7 +1707,7 @@ impl App {
         self.audio.set_volume(self.volume);
         self.audio.set_eq(self.eq_gains);
         self.scroll_to_key = Some(nk.clone());
-        ctx.send_viewport_cmd(ViewportCommand::Title(format!("{} · {} — {}", tr.title, tr.display_artist(), APP_NAME)));
+        ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, ViewportCommand::Title(format!("{} · {} — {}", tr.title, tr.display_artist(), APP_NAME)));
         if let Some(tray) = &self.tray {
             let _ = tray.set_tooltip(Some(format!("{} — {} · {}", tr.title, tr.display_artist(), APP_NAME)));
         }
@@ -1648,6 +2069,11 @@ impl App {
             ctx.memory_mut(|m| m.request_focus(egui::Id::new("search_edit")));
         }
         if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+            if self.mini.open {
+                // O pop-up da bandeja está por cima de tudo: Esc fecha ele.
+                crate::ui::mini::close_mini(self, false);
+                return;
+            }
             if self.shortcuts_open {
                 self.shortcuts_open = false;
             } else if self.menu.is_some() {
@@ -1875,6 +2301,16 @@ impl App {
                         }
                     }
                     "save" => self.save(),
+                    "mini" => match arg {
+                        "open" => self.open_mini(ctx, None),
+                        "close" => crate::ui::mini::close_mini(self, false),
+                        "double" => {
+                            self.mini.last_double = Some(Instant::now());
+                            self.mini.pending = None;
+                            self.restore_window(ctx);
+                        }
+                        _ => {}
+                    },
                     "specdump" => {
                         let p = self.index.get(&self.current_key).and_then(|&i| self.covers.palette(&self.tracks[i].path));
                         let wave_max = self.analyzer.wave.iter().fold(0.0f32, |m, v| m.max(v.abs()));
@@ -1891,6 +2327,12 @@ impl App {
                             "accent": self.accent_color,
                             "playing": self.audio.state() == PlayState::Playing,
                             "frame": self.frame_count,
+                            "current": self.current_key,
+                            "hidden": self.hidden,
+                            "theme": self.theme_name,
+                            "mini_open": self.mini.open,
+                            "mini_focused": self.mini.focused,
+                            "mini_pending": self.mini.pending.is_some(),
                         });
                         let _ = std::fs::write(dir.join("spec.json"), j.to_string());
                     }
@@ -1943,7 +2385,7 @@ impl App {
             let _ = std::fs::remove_file(&cmd);
             let name = name.trim().to_string();
             if !name.is_empty() {
-                ctx.send_viewport_cmd(ViewportCommand::Screenshot(egui::UserData::new(name)));
+                ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, ViewportCommand::Screenshot(egui::UserData::new(name)));
                 ctx.request_repaint();
             }
         }
@@ -1954,6 +2396,12 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
         self.test_hooks(ctx);
         self.tick(ctx);
+    }
+
+    /// A janela principal é sempre opaca; o alpha do contexto gráfico fica
+    /// disponível para o viewport do pop-up (cantos arredondados e sombra).
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        self.theme.window_bg.c().to_normalized_gamma_f32()
     }
 }
 
@@ -2026,6 +2474,18 @@ impl App {
         while let Ok(msg) = self.tray_rx.try_recv() {
             self.handle_tray_msg(ctx, msg);
         }
+        // clique esquerdo simples na bandeja: abre o mini player depois da
+        // carência que o distingue de um duplo clique
+        if let Some((at, rect)) = self.mini.pending {
+            if at.elapsed() >= Duration::from_millis(220) {
+                self.mini.pending = None;
+                if !self.mini.open && self.hidden {
+                    self.open_mini(ctx, rect);
+                }
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(20));
+            }
+        }
         let st = self.audio.state();
         self.analyzer.update(&self.audio, st == PlayState::Playing, dt);
         if self.tray_prev_state != Some(st) {
@@ -2060,7 +2520,7 @@ impl App {
         // close request
         if ctx.input(|i| i.viewport().close_requested()) {
             if !self.quitting && self.close_to_tray && (self.tray_present || self.tray.is_some()) {
-                ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+                ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, ViewportCommand::CancelClose);
                 self.hide_window(ctx);
             } else {
                 self.quitting = true;
@@ -2072,8 +2532,10 @@ impl App {
         // restore command does not immediately hide it again.
         let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
         if !self.hidden {
+            let suppress = self.suppress_minimize_until.map(|t| Instant::now() < t).unwrap_or(false);
             if minimized
                 && !self.was_minimized
+                && !suppress
                 && !self.quitting
                 && self.close_to_tray
                 && (self.tray_present || self.tray.is_some())
@@ -2089,7 +2551,13 @@ impl App {
             }
         }
 
-        self.draw_ui(ctx);
+        // Com a janela estacionada (bandeja) o root não precisa desenhar a UI
+        // principal; o pop-up do mini player continua sendo renderizado.
+        let real = has_real_window();
+        if !(self.hidden && real) {
+            self.draw_ui(ctx);
+        }
+        crate::ui::mini::draw_mini_window(self, ctx);
 
         // scheduled save
         if let Some(at) = self.save_at {
@@ -2103,8 +2571,9 @@ impl App {
                 self.toast = None;
             }
         }
-        // repaint cadence: smooth during playback, relaxed otherwise
-        if st == PlayState::Playing {
+        // repaint cadence: smooth during playback or with the mini player open,
+        // relaxed otherwise
+        if st == PlayState::Playing || self.mini.open {
             ctx.request_repaint_after(Duration::from_millis(33));
         } else {
             ctx.request_repaint_after(Duration::from_millis(180));
@@ -2137,6 +2606,7 @@ pub fn run() -> eframe::Result<()> {
         .with_title(APP_NAME)
         .with_decorations(false)
         .with_resizable(true)
+        .with_transparent(true)
         .with_inner_size([win_w, win_h])
         .with_min_inner_size([900.0, 600.0]);
     if let Some(ic) = app_icon {

@@ -264,6 +264,10 @@ fn probe(app: &mut fedra::App) -> Value {
         "spec_treble": app.analyzer.treble,
         "spec_wave_max": app.analyzer.wave.iter().fold(0.0f32, |m, v| m.max(v.abs())),
         "palette": app.index.get(&app.current_key).and_then(|&i| app.covers.palette(&app.tracks[i].path)).map(|p| format!("#{:02X}{:02X}{:02X}", p.primary.r, p.primary.g, p.primary.b)),
+        "mini_open": app.mini.open,
+        "mini_pos": app.mini.pos.map(|p| json!([p.x, p.y])),
+        "mini_focused": app.mini.focused,
+        "mini_pending": app.mini.pending.is_some(),
     })
 }
 
@@ -297,6 +301,8 @@ fn main() {
     if script.get("tray").and_then(|v| v.as_bool()).unwrap_or(false) {
         app.tray_present = true;
     }
+    // Sem janela nativa no harness: o mini player é desenhado como sobreposição.
+    app.mini_overlay = true;
     d.idle(&mut app, 3);
 
     let mut results: Vec<Value> = Vec::new();
@@ -427,6 +433,14 @@ fn main() {
                     "prev" => Some(fedra::TrayMsg::Prev),
                     "next" => Some(fedra::TrayMsg::Next),
                     "quit" => Some(fedra::TrayMsg::Quit),
+                    "mini" => {
+                        let rect = op.get("rect").and_then(|v| v.as_array()).and_then(|a| {
+                            let v: Vec<f32> = a.iter().filter_map(|x| x.as_f64().map(|f| f as f32)).collect();
+                            if v.len() == 4 { Some([v[0], v[1], v[2], v[3]]) } else { None }
+                        });
+                        Some(fedra::TrayMsg::Mini { rect })
+                    }
+                    "mini_open" => Some(fedra::TrayMsg::MiniOpen),
                     _ => None,
                 };
                 if let Some(m) = m {
