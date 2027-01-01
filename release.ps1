@@ -53,8 +53,12 @@ try {
         if ($LASTEXITCODE -ne 0) { throw "git push tag falhou" }
         # 4. GitHub release with the exe attached
         $notes = "Fedra Music v$version`n`nSHA-256: $sha"
-        $relExists = & $gh release view $tag -R $Repo 2>$null
-        if ($LASTEXITCODE -eq 0) {
+        $prevEap = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
+        & $gh release view $tag -R $Repo *> $null
+        $relCode = $LASTEXITCODE
+        $ErrorActionPreference = $prevEap
+        if ($relCode -eq 0) {
             & $gh release upload $tag $exe -R $Repo --clobber
             if ($LASTEXITCODE -ne 0) { throw "gh release upload falhou" }
         } else {
