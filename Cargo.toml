@@ -1,0 +1,46 @@
+[package]
+name = "fedra-music"
+version = "3.0.0"
+edition = "2021"
+description = "Fedra Music - player de musica offline para Windows"
+license = "MIT"
+
+[lib]
+name = "fedra"
+path = "src/lib.rs"
+
+[[bin]]
+name = "FedraMusic"
+path = "src/main.rs"
+
+[[bin]]
+name = "fedra_harness"
+path = "src/bin/fedra_harness.rs"
+required-features = ["harness"]
+
+[features]
+default = []
+# Builds the headless test driver (`cargo build --features harness --bin fedra_harness`).
+harness = []
+
+[dependencies]
+eframe = { version = "=0.31.1", default-features = false, features = ["glow", "default_fonts"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+lofty = "=0.21.1"
+image = { version = "=0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico"] }
+symphonia = { version = "=0.5.4", features = ["all"] }
+cpal = "=0.16.0"
+rfd = "=0.15.4"
+tray-icon = "=0.22.0"
+muda = "=0.17.2"
+rand = "=0.8.5"
+regex = "1"
+unicode-normalization = "0.1"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"

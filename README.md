@@ -1,64 +1,66 @@
 # Fedra Music
 
-Player de música offline para Windows com interface preto e branco em vidro líquido (liquid glass), foto de fundo com opacidades ajustáveis, biblioteca com playlists, favoritas, recentes, letras sincronizadas e equalizador de 5 bandas.
-
-- Download do executável: https://github.com/escautis/Lumen/releases/latest (arquivo único, portátil, não precisa instalar)
-- Código-fonte: `main.py` + pacote `fedra/`
-- Build local do executável: `dist/FedraMusic.exe`, gerado por `build.ps1`
+Player de música offline para Windows, escrito em Rust (v3, visual renovado). Executável único, portátil, sem instalador.
 
 ## Recursos
 
-- toca arquivos locais: mp3, flac, wav, m4a, aac, ogg, opus, aiff, aif
-- interface em 3 colunas: **Biblioteca / Navegação**, **Capa em destaque** e **Letras sincronizadas** (recolhível), com painéis, barra superior, abas e barra inferior em vidro líquido translúcido e minimalista
-- tema padrão preto e branco (escuro e claro monocromáticos), com cores de destaque opcionais nas configurações
-- navegação com histórico (`<` e `>`): **Biblioteca**, **Playlists** (inclui **Favoritas** automática e playlists personalizadas), **Tocadas recentemente** e **Configurações**
-- busca instantânea por título, artista, álbum ou arquivo
-- adicionar músicas e pastas (recursivo) ou arrastar e soltar na janela
-- miniatura da capa individual em cada faixa da lista (com arte padrão do Fedra Music quando não há capa), carregada em segundo plano para não travar a interface, e indicador de reprodução na faixa atual
-- coluna de álbum e duração alinhadas na lista de músicas
-- ordenação da biblioteca: ordem adicionada, título (A–Z / Z–A), artista (A–Z / Z–A), álbum (A–Z / Z–A), duração (menor → maior / maior → menor) e reproduções (mais tocadas → menos tocadas / menos tocadas → mais tocadas)
-- contagem de reproduções persistida por faixa
-- foto de fundo personalizada com **Opacidade da foto** e **Opacidade das abas e painéis** ajustáveis por controles deslizantes em **Configurações**, com fundo desfocado atrás dos painéis de vidro
-- escala da lista (85% a 160%) e largura da coluna da biblioteca ajustáveis arrastando a borda, via menu rápido ou em **Configurações**
-- painel de letras `.lrc` sincronizadas (alinhado à esquerda, linha atual destacada, clique na linha para pular) e letras simples
-- equalizador de 5 bandas com predefinições (`Flat`, `Rock`, `Pop`, `Jazz`, `Clássico`, `Eletrônica`, `Grave`, `Vocal` e `Personalizado`) em **Configurações** e no botão rápido da barra inferior (`E`)
-- reprodução suave: buffer de áudio ampliado, prioridade elevada para a thread de áudio e carregamento assíncrono de capas para evitar engasgos durante rolagem, buscas, ordenação e troca de tema
-- modo aleatório (`S`), repetir (`desligado` / `todas` / `uma`), barra de progresso e volume com curva suave
-- modo focado (esconde a barra lateral para destacar capa e letras)
-- bandeja do sistema com controles rápidos e opção **Ao fechar** (`Bandeja` ou `Sair`)
-- migração automática dos dados anteriores do Lumen (`%APPDATA%\Lumen\state.json` → `%APPDATA%\FedraMusic\state.json` e fotos de fundo em `%APPDATA%\FedraMusic\backgrounds\`), incluindo a foto de fundo quando houver
+- Reprodução local de MP3, FLAC, WAV, M4A/AAC, OGG Vorbis, AIFF/AIF (decodificação via Symphonia, saída via cpal/WASAPI)
+- Fila de áudio com buffer amplo (1,2 s) e thread de áudio em prioridade Pro Audio
+- Equalizador de 5 bandas (60 Hz, 230 Hz, 910 Hz, 3,6 kHz, 14 kHz) com 9 presets e modo personalizado, em pop-up flutuante
+- Palco central com capa circular, spectrum radial animado (2 anéis) e halo que respira enquanto toca
+- Letras `.lrc` sincronizadas na mesma pasta da música (clique na linha para pular), com linha ativa destacada e fade inferior
+- Biblioteca com capas dos arquivos, miniaturas assíncronas e capa padrão embutida
+- Playlists (criar, renomear, excluir, adicionar pela música), Favoritas e Tocadas recentemente
+- Ordenação por ordem adicionada, título, artista, álbum, duração e mais/menos tocadas
+- Busca por título, artista, álbum ou nome do arquivo
+- Foto de fundo com opacidades ajustáveis da foto e dos painéis (liquid glass)
+- Temas escuro, claro e automático (acompanha o tema do Windows em tempo real), com miniaturas no seletor e 9 presets de cor de destaque + cor personalizada
+- Configurações e Equalizador como pop-ups flutuantes sobre o player (fecham com Esc ou clique fora)
+- Escala da lista (85% a 160%) e largura da coluna da biblioteca ajustáveis por arraste, menu rápido ou Configurações
+- Modo focado (esconde a barra lateral para destacar capa e letras)
+- Bandeja do sistema (mostrar, tocar/pausar, anterior, próxima, sair) e fechar para a bandeja
+- Arrastar e soltar arquivos ou pastas na janela
+- Persistência em `%APPDATA%\FedraMusic\state.json`, com migração automática de `%APPDATA%\Lumen\state.json`
 
 ## Atalhos
 
 - `Espaço`: tocar / pausar
-- `←` / `→`: voltar / avançar 5 segundos
-- `↑` / `↓`: aumentar / diminuir o volume em 5%
-- `S`: ligar / desligar o modo aleatório
-- `M`: silenciar / ativar som
-- `E`: abrir / fechar o equalizador rápido
-- `L`: mostrar / ocultar o painel de letras
 - `Ctrl+F`: focar a busca
 - `Ctrl+O`: adicionar músicas
 - `Ctrl+Shift+O`: adicionar pasta
-- `Esc`: fechar equalizador rápido / desfocar busca
+- `Esc`: fechar menus, equalizador rápido, diálogos ou desfocar a busca
+- `S`: modo aleatório
+- `M`: silenciar / ativar som
+- `E`: equalizador rápido
+- `L`: mostrar / ocultar letras
+- `←` / `→`: retroceder / avançar 5 s
+- `↑` / `↓`: volume +5% / -5%
 
-## Onde os dados ficam
+## Compilar
 
-`%APPDATA%\FedraMusic\state.json` e fotos de fundo em `%APPDATA%\FedraMusic\backgrounds\`
-
-## Recompilar
-
-```powershell
-python -m pip install -r requirements-build.txt
-powershell -ExecutionPolicy Bypass -File .\build.ps1 -Python "<caminho-do-python>"
-```
-
-## Publicar uma atualização
+Requer toolchain Rust `stable-x86_64-pc-windows-gnu` (não precisa de MSVC nem de privilégios de administrador; o linker `rust-lld` e as bibliotecas do MinGW vêm da própria toolchain).
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File .\release.ps1 -Version 2.1.0 -Python "<caminho-do-python>"
+cargo build --release
 ```
 
-## Licença
+O executável fica em `target\release\FedraMusic.exe`.
 
-MIT. Veja `LICENSE`.
+## Estrutura
+
+- `src/main.rs` / `src/lib.rs`: ponto de entrada e módulos
+- `src/app.rs`: estado do app, biblioteca, fila, reprodução, bandeja, atalhos e ciclo de vida
+- `src/bin/fedra_harness.rs`: driver de testes in-process (feature opcional `harness`)
+- `src/ui/`: interface desenhada com egui (`topbar`, `sidebar`, `center`, `settings`, `lyrics`, `dock`, `overlays`)
+- `src/audio.rs`: motor de áudio (Symphonia + cpal), reamostragem, EQ biquad e limitador
+- `src/library.rs`: leitura de tags/capas, cache de miniaturas, letras `.lrc`, store e migração
+- `src/backdrop.rs`: foto de fundo, vidro fosco e gradientes
+- `src/theme.rs`: paletas e derivação do tema
+- `src/widgets.rs`, `src/icons.rs`: componentes desenhados à mão e ícones vetoriais
+- `assets/`: ícone, capa padrão e licença
+
+## Dados
+
+- Estado: `%APPDATA%\FedraMusic\state.json`
+- Fotos de fundo importadas: `%APPDATA%\FedraMusic\backgrounds\`
+- Compatível com o estado criado pela versão anterior em Python; na primeira execução, se não houver estado do Fedra Music, importa o de `%APPDATA%\Lumen\state.json`
