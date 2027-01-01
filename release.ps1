@@ -47,10 +47,15 @@ try {
         if ($LASTEXITCODE -ne 0) { throw "git tag falhou" }
     }
     if (-not $NoPush) {
+        $prevEap = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
         & $git push origin main
-        if ($LASTEXITCODE -ne 0) { throw "git push main falhou" }
+        $pushMain = $LASTEXITCODE
         & $git push origin $tag
-        if ($LASTEXITCODE -ne 0) { throw "git push tag falhou" }
+        $pushTag = $LASTEXITCODE
+        $ErrorActionPreference = $prevEap
+        if ($pushMain -ne 0) { throw "git push main falhou" }
+        if ($pushTag -ne 0) { throw "git push tag falhou" }
         # 4. GitHub release with the exe attached
         $notes = "Fedra Music v$version`n`nSHA-256: $sha"
         $prevEap = $ErrorActionPreference
